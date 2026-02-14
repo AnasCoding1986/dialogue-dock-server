@@ -1,5 +1,14 @@
 const express = require('express');
 const app = express();
+const http = require('http');
+const server = http.createServer(app);
+const { Server } = require("socket.io");
+const io = new Server(server, {
+  cors: {
+    origin: "*",
+    methods: ["GET", "POST"]
+  }
+});
 const cors = require('cors');
 const jwt = require('jsonwebtoken');
 require('dotenv').config();
@@ -103,8 +112,42 @@ async function run() {
 
     // allMsg routes
     app.get('/allMsg', async (req, res) => {
-      const allMessages = await allMsgCollection.find().sort({ postTime: -1 }).toArray();
-      res.send(allMessages);
+      const page = parseInt(req.query.page) || 1;
+      const limit = parseInt(req.query.limit) || 10;
+      const skip = (page - 1) * limit;
+      const search = req.query.search || "";
+      const sort = req.query.sort || "newest";
+
+      let filter = {};
+      if (search) {
+        filter = {
+          $or: [
+            { title: { $regex: search, $options: "i" } },
+            { text: { $regex: search, $options: "i" } },
+            { tag: { $regex: search, $options: "i" } }
+          ]
+        };
+      }
+
+      let sortOptions = { postTime: -1 };
+      if (sort === 'popular') {
+        sortOptions = { upvote: -1 };
+      }
+
+      const allMessages = await allMsgCollection.find(filter)
+        .sort(sortOptions)
+        .skip(skip)
+        .limit(limit)
+        .toArray();
+
+      const total = await allMsgCollection.countDocuments(filter);
+
+      res.send({
+        messages: allMessages,
+        totalPages: Math.ceil(total / limit),
+        currentPage: page,
+        totalMessages: total
+      });
     });
 
     app.get('/allMsg/:id', async (req, res) => {
@@ -132,18 +175,21 @@ async function run() {
 
       msg.postTime = new Date().toISOString();
       const result = await allMsgCollection.insertOne(msg);
+      io.emit('new-post', msg);
       res.send(result);
     });
 
     app.patch('/allMsg/upvote/:id', async (req, res) => {
       const id = req.params.id;
       const result = await allMsgCollection.updateOne({ _id: new ObjectId(id) }, { $inc: { upvote: 1 } });
+      io.emit('vote-update', { id, type: 'upvote' });
       res.send(result);
     });
 
     app.patch('/allMsg/downvote/:id', async (req, res) => {
       const id = req.params.id;
       const result = await allMsgCollection.updateOne({ _id: new ObjectId(id) }, { $inc: { downvote: 1 } });
+      io.emit('vote-update', { id, type: 'downvote' });
       res.send(result);
     });
 
@@ -169,6 +215,7 @@ async function run() {
     app.post('/comments', async (req, res) => {
       const comment = req.body;
       const result = await commentsCollection.insertOne(comment);
+      io.emit('new-comment', comment);
       res.send(result);
     });
 
@@ -181,6 +228,7 @@ async function run() {
     app.post('/notification', async (req, res) => {
       const notification = req.body;
       const result = await notificationCollection.insertOne(notification);
+      io.emit('new-notification', notification);
       res.send(result);
     });
 
@@ -210,6 +258,6 @@ app.get('/', (req, res) => {
   res.send('DialogueDock is running');
 });
 
-app.listen(port, () => {
+server.listen(port, () => {
   console.log(`DialogueDock is sitting on port ${port}`);
 });
