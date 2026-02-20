@@ -45,22 +45,24 @@ const client = new MongoClient(uri, {
 });
 
 async function run() {
-  let retries = 5;
+  let retries = 8;
+  let connected = false;
   while (retries > 0) {
     try {
-      // Connect the client to the server (optional starting in v4.7)
+      // Connect the client to the server
       await client.connect();
       console.log("Connected to MongoDB");
+      connected = true;
       break; // connection successful
     } catch (err) {
       console.error(`Connection attempt failed. Retries left: ${retries - 1}`, err.message);
       retries -= 1;
       if (retries === 0) {
-        console.error("All connection attempts failed. Exiting.");
-        process.exit(1);
+        console.error("All connection attempts failed. Server will continue running but DB operations will fail.");
+        break;
       }
-      // Wait 3 seconds before retrying
-      await new Promise(res => setTimeout(res, 3000));
+      // Wait 5 seconds before retrying
+      await new Promise(res => setTimeout(res, 5000));
     }
   }
 
@@ -91,12 +93,22 @@ async function run() {
     });
   };
 
-  // Middleware to verify admin
+  // Middleware to verify admin (allows both admin and superadmin)
   const verifyAdmin = async (req, res, next) => {
     const email = req.decoded.email;
     const user = await userCollection.findOne({ email });
-    if (user?.role !== 'admin') {
+    if (user?.role !== 'admin' && user?.role !== 'superadmin') {
       return res.status(403).send({ message: 'forbidden access' });
+    }
+    next();
+  };
+
+  // Middleware to verify super admin only
+  const verifySuperAdmin = async (req, res, next) => {
+    const email = req.decoded.email;
+    const user = await userCollection.findOne({ email });
+    if (user?.role !== 'superadmin') {
+      return res.status(403).send({ message: 'forbidden access - super admin only' });
     }
     next();
   };
@@ -113,7 +125,26 @@ async function run() {
       return res.status(403).send({ message: 'forbidden access' });
     }
     const user = await userCollection.findOne({ email });
-    res.send({ admin: user?.role === 'admin' });
+    const role = user?.role || 'user';
+    res.send({
+      admin: role === 'admin' || role === 'superadmin',
+      role: role
+    });
+  });
+
+  // Get user role
+  app.get('/users/role/:email', verifyToken, async (req, res) => {
+    const email = req.params.email;
+    if (email !== req.decoded.email) {
+      return res.status(403).send({ message: 'forbidden access' });
+    }
+    const user = await userCollection.findOne({ email });
+    const role = user?.role || 'user';
+    res.send({
+      role: role,
+      isAdmin: role === 'admin' || role === 'superadmin',
+      isSuperAdmin: role === 'superadmin'
+    });
   });
 
   app.post('/users', async (req, res) => {
@@ -132,10 +163,37 @@ async function run() {
     res.send(result);
   });
 
+  // Promote user to admin (admin or superadmin can do this)
   app.patch('/users/admin/:id', verifyToken, verifyAdmin, async (req, res) => {
     const id = req.params.id;
+    const targetUser = await userCollection.findOne({ _id: new ObjectId(id) });
+    // Prevent promoting a superadmin (their role shouldn't be changed by admin)
+    if (targetUser?.role === 'superadmin') {
+      return res.status(403).send({ message: 'Cannot modify super admin role' });
+    }
     const result = await userCollection.updateOne({ _id: new ObjectId(id) }, { $set: { role: 'admin' } });
     res.send(result);
+  });
+
+  // Remove admin role (super admin only)
+  app.patch('/users/remove-admin/:id', verifyToken, verifySuperAdmin, async (req, res) => {
+    const id = req.params.id;
+    const targetUser = await userCollection.findOne({ _id: new ObjectId(id) });
+    if (targetUser?.role === 'superadmin') {
+      return res.status(403).send({ message: 'Cannot demote a super admin' });
+    }
+    const result = await userCollection.updateOne({ _id: new ObjectId(id) }, { $unset: { role: '' } });
+    res.send(result);
+  });
+
+  // Platform statistics (admin+ access)
+  app.get('/stats', verifyToken, verifyAdmin, async (req, res) => {
+    const totalUsers = await userCollection.countDocuments();
+    const totalPosts = await allMsgCollection.countDocuments();
+    const totalComments = await commentsCollection.countDocuments();
+    const totalAdmins = await userCollection.countDocuments({ role: 'admin' });
+    const totalMembers = await userCollection.countDocuments({ membership: 'member' });
+    res.send({ totalUsers, totalPosts, totalComments, totalAdmins, totalMembers });
   });
 
   // allMsg routes
@@ -236,7 +294,11 @@ async function run() {
   // Comments routes
 
   app.get('/comments', async (req, res) => {
-    const allComments = await commentsCollection.find().toArray();
+    let query = {};
+    if (req.query.postId) {
+      query.postId = req.query.postId;
+    }
+    const allComments = await commentsCollection.find(query).toArray();
     res.send(allComments);
   });
 
