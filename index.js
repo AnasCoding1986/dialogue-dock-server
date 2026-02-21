@@ -143,7 +143,8 @@ async function run() {
     res.send({
       role: role,
       isAdmin: role === 'admin' || role === 'superadmin',
-      isSuperAdmin: role === 'superadmin'
+      isSuperAdmin: role === 'superadmin',
+      membership: user?.membership || 'free'
     });
   });
 
@@ -306,6 +307,12 @@ async function run() {
     const comment = req.body;
     const result = await commentsCollection.insertOne(comment);
     io.emit('new-comment', comment);
+    res.send(result);
+  });
+
+  app.delete('/comments/:id', verifyToken, async (req, res) => {
+    const id = req.params.id;
+    const result = await commentsCollection.deleteOne({ _id: new ObjectId(id) });
     res.send(result);
   });
 
