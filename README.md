@@ -1,42 +1,294 @@
-### Project Overview
-- **DialogueDock** is a platform designed for people to share their thoughts and ideas by adding posts. It solves the problem of scattered discussions and provides a centralized place for thoughtful dialogue.
+# DialogueDock — Server
 
-### Features
-- **User Authentication**: Secure sign-up and login system to ensure user privacy and data security.
-- **Post Creation and Management**: Users can create, edit, and delete their posts with a rich text editor.
-- **Comment and Interaction**: Users can comment on posts, fostering interaction and engagement within the community.
+<div align="center">
 
-### Technologies Used
-- **Frontend**: React.js
-- **Backend**: Node.js with Express.js
-- **Database**: MongoDB
-- **Authentication**: JWT (JSON Web Tokens)
+**RESTful API backend for the DialogueDock community forum platform.**
 
-### Local Setup Instructions
-1. **Clone the Repository**:
-    ```bash
-    git clone https://github.com/username/DialogueDock.git
-    ```
-2. **Navigate to the Project Directory**:
-    ```bash
-    cd DialogueDock
-    ```
-3. **Install Dependencies**:
-    ```bash
-    npm install
-    ```
-4. **Set Up Environment Variables**:
-    - Create a `.env` file in the root directory.
-    - Add the necessary environment variables (e.g., `DB_URI`, `JWT_SECRET`).
+[![Node.js](https://img.shields.io/badge/Node.js-18+-339933?logo=node.js&logoColor=white)](https://nodejs.org/)
+[![Express](https://img.shields.io/badge/Express-4-000000?logo=express&logoColor=white)](https://expressjs.com/)
+[![MongoDB](https://img.shields.io/badge/MongoDB-6-47A248?logo=mongodb&logoColor=white)](https://www.mongodb.com/)
+[![Stripe](https://img.shields.io/badge/Stripe-Payments-635BFF?logo=stripe&logoColor=white)](https://stripe.com/)
+[![Vercel](https://img.shields.io/badge/Deployed%20on-Vercel-000?logo=vercel&logoColor=white)](https://vercel.com/)
 
-5. **Run the Development Server**:
-    ```bash
-    npm start
-    ```
+🔗 **Live API Base URL:** `https://y-blush-three.vercel.app`
 
-By following these steps, you'll have the DialogueDock project running locally on your machine.
+</div>
 
+---
 
+## 📖 Overview
 
+This is the Express.js + MongoDB backend for **DialogueDock**. It handles:
 
+- User registration, authentication (JWT), and role management
+- Full CRUD for posts (messages) and comments
+- Real-time events via **Socket.io**
+- Membership upgrades via **Stripe** payment intents
+- Admin & Super Admin protected routes with layered middleware
 
+---
+
+## 🛠️ Tech Stack
+
+| Category | Technology |
+|---|---|
+| **Runtime** | Node.js |
+| **Framework** | Express.js 4 |
+| **Database** | MongoDB 6 (Atlas) |
+| **Authentication** | JSON Web Tokens (`jsonwebtoken`) |
+| **Real-time** | Socket.io 4 |
+| **Payments** | Stripe 15 |
+| **CORS** | `cors` |
+| **Config** | `dotenv` |
+| **Deployment** | Vercel (Serverless) |
+
+---
+
+## 📁 Project Structure
+
+```
+dialogue-dock-server/
+├── index.js          # Main application — all routes, middleware, DB logic
+├── vercel.json       # Vercel deployment configuration
+├── package.json      # Dependencies and scripts
+├── .env              # Environment variables (never commit this)
+└── .gitignore        # Files excluded from version control
+```
+
+---
+
+## 🗄️ Database Collections
+
+All collections live in the **`DialogueDock`** MongoDB database:
+
+| Collection | Description |
+|---|---|
+| `users` | User accounts, roles (`user` / `admin` / `superadmin`), membership status |
+| `allMsg` | Posts — title, text, tag, upvotes, downvotes, comment count, timestamps |
+| `comments` | Comments linked to posts via `postId` |
+| `notification` | Site-wide announcements created by admins |
+
+---
+
+## 🔐 Middleware / Auth Guards
+
+| Middleware | Protects | Description |
+|---|---|---|
+| `verifyToken` | Most write routes | Validates the `Authorization: Bearer <token>` JWT header |
+| `verifyAdmin` | Admin routes | Checks the user's role is `admin` **or** `superadmin` |
+| `verifySuperAdmin` | Super Admin routes | Checks the user's role is strictly `superadmin` |
+
+---
+
+## 📡 API Reference
+
+### Root
+
+| Method | Endpoint | Auth | Description |
+|---|---|---|---|
+| `GET` | `/` | — | Health check — returns `"DialogueDock is running"` |
+
+---
+
+### 🔑 Auth
+
+| Method | Endpoint | Auth | Description |
+|---|---|---|---|
+| `POST` | `/jwt` | — | Issues a signed JWT. Send `{ email }` in the body. Returns `{ token }` |
+
+---
+
+### 👤 Users
+
+| Method | Endpoint | Auth | Description |
+|---|---|---|---|
+| `GET` | `/users` | `verifyToken` | Get all users |
+| `GET` | `/users/admin/:email` | `verifyToken` | Check if a user is admin/superadmin by email. Returns `{ admin, role }` |
+| `GET` | `/users/role/:email` | `verifyToken` | Get full role info for a user. Returns `{ role, isAdmin, isSuperAdmin, membership }` |
+| `POST` | `/users` | — | Register a new user (skips if email already exists) |
+| `PATCH` | `/users/:email` | `verifyToken` | Upgrade a user's membership to `"member"` |
+| `PATCH` | `/users/admin/:id` | `verifyToken` + `verifyAdmin` | Promote a user to `admin` role (cannot promote superadmin) |
+| `PATCH` | `/users/remove-admin/:id` | `verifyToken` + `verifySuperAdmin` | Demote an admin back to regular user (super admin only) |
+
+---
+
+### 📝 Posts (`/allMsg`)
+
+| Method | Endpoint | Auth | Description |
+|---|---|---|---|
+| `GET` | `/allMsg` | — | Get paginated posts. Supports `?page`, `?limit`, `?search`, `?sort=newest\|popular` |
+| `GET` | `/allMsg/:id` | — | Get a single post by MongoDB `_id` |
+| `GET` | `/allMsg/count/:email` | `verifyToken` | Get the post count for a specific user (used to enforce free-tier limit) |
+| `POST` | `/allMsg` | `verifyToken` | Create a new post. Free users are limited to **5 posts** |
+| `PATCH` | `/allMsg/upvote/:id` | — | Increment the upvote count by 1 |
+| `PATCH` | `/allMsg/downvote/:id` | — | Increment the downvote count by 1 |
+| `PATCH` | `/allMsg/commentsCount/:id` | — | Increment the comment counter on a post |
+| `DELETE` | `/allMsg/:id` | — | Delete a post by `_id` |
+
+> **Free-tier limit:** Users without `membership: "member"` can create a maximum of **5 posts**.  
+> **Real-time:** `POST /allMsg` emits a `new-post` Socket.io event to all connected clients.
+
+---
+
+### 💬 Comments
+
+| Method | Endpoint | Auth | Description |
+|---|---|---|---|
+| `GET` | `/comments` | — | Get all comments. Filter by post using `?postId=<id>` |
+| `POST` | `/comments` | — | Add a new comment. Emits `new-comment` Socket.io event |
+| `DELETE` | `/comments/:id` | `verifyToken` | Delete a comment by `_id` |
+
+---
+
+### 🔔 Notifications
+
+| Method | Endpoint | Auth | Description |
+|---|---|---|---|
+| `GET` | `/notification` | — | Get all announcements |
+| `POST` | `/notification` | — | Create a new announcement. Emits `new-notification` Socket.io event |
+
+---
+
+### 💳 Payments (Stripe)
+
+| Method | Endpoint | Auth | Description |
+|---|---|---|---|
+| `POST` | `/create-payment-intent` | — | Creates a Stripe PaymentIntent. Send `{ price }` in the body. Returns `{ clientSecret }` |
+
+---
+
+### 📊 Platform Stats
+
+| Method | Endpoint | Auth | Description |
+|---|---|---|---|
+| `GET` | `/stats` | `verifyToken` + `verifyAdmin` | Returns `{ totalUsers, totalPosts, totalComments, totalAdmins, totalMembers }` |
+
+---
+
+## ⚡ Real-time Events (Socket.io)
+
+| Event (emitted) | Triggered by | Payload |
+|---|---|---|
+| `new-post` | `POST /allMsg` | The newly created post object |
+| `vote-update` | `PATCH /allMsg/upvote\|downvote/:id` | `{ id, type: "upvote" \| "downvote" }` |
+| `new-comment` | `POST /comments` | The newly created comment object |
+| `new-notification` | `POST /notification` | The newly created notification object |
+
+---
+
+## ⚙️ Environment Variables
+
+Create a `.env` file in the root of `dialogue-dock-server/` with the following keys:
+
+```env
+# Server
+PORT=5000
+
+# MongoDB Atlas credentials
+DB_USER=your_mongodb_username
+DB_PASS=your_mongodb_password
+
+# JWT Secret (use a long random string)
+ACCESS_TOKEN_SECRET=your_jwt_secret_key
+
+# Stripe Secret Key
+STRIPE_SECRET_KEY=your_stripe_secret_key
+```
+
+> ⚠️ **Never commit your `.env` file.** Add it to `.gitignore` and share secrets securely with collaborators via a password manager or secrets vault.
+
+---
+
+## 🚀 Local Setup
+
+### Prerequisites
+- **Node.js** v18 or later
+- **npm** v9 or later
+- A **MongoDB Atlas** cluster (or local MongoDB instance)
+- A **Stripe** account for payment testing
+
+### Steps
+
+```bash
+# 1. Navigate to the server directory
+cd dialogue-dock-server
+
+# 2. Install dependencies
+npm install
+
+# 3. Create your environment file
+# Copy the template below into a new .env file and fill in your credentials
+cp .env.example .env   # or create .env manually
+
+# 4. Start the server
+npm start
+```
+
+The server will start on **http://localhost:5000** by default.
+
+---
+
+## 📜 Available Scripts
+
+| Command | Description |
+|---|---|
+| `npm start` | Start the server with `node index.js` |
+
+---
+
+## 🌐 CORS Configuration
+
+The server accepts cross-origin requests from the following origins:
+
+```
+http://localhost:5173   (Vite dev server)
+http://localhost:5174
+http://localhost:3000
+https://y-blush-three.vercel.app  (Production client)
+```
+
+To add additional origins, update the `origin` array in the `cors()` middleware in `index.js`.
+
+---
+
+## ☁️ Deployment (Vercel)
+
+This server is configured for **Vercel Serverless** deployment via `vercel.json`:
+
+```json
+{
+  "version": 2,
+  "builds": [{ "src": "./index.js", "use": "@vercel/node" }],
+  "routes": [{ "src": "/(.*)", "dest": "/", "methods": ["GET","POST","PUT","PATCH","DELETE","OPTIONS"] }]
+}
+```
+
+To deploy:
+
+```bash
+# Install Vercel CLI
+npm install -g vercel
+
+# Deploy
+vercel --prod
+```
+
+Set all environment variables from `.env` in your **Vercel project settings → Environment Variables** before deploying.
+
+---
+
+## 🔒 Role System
+
+| Role | Set In DB As | Capabilities |
+|---|---|---|
+| **Normal User** | *(no role field)* | Browse, post (up to 5), comment, vote |
+| **Admin** | `role: "admin"` | All user capabilities + manage users, view reports, post announcements |
+| **Super Admin** | `role: "superadmin"` | All admin capabilities + platform stats, manage admins, demote admins |
+
+> The first Super Admin must be set manually in the MongoDB `users` collection by adding `"role": "superadmin"` to the document.
+
+---
+
+## 📄 License
+
+This project is for educational and portfolio purposes.
