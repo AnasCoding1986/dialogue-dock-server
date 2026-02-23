@@ -254,10 +254,18 @@ async function run() {
     const msg = req.body;
     const email = req.decoded.email;
     const user = await userCollection.findOne({ email });
-    const messageCount = await allMsgCollection.countDocuments({ email });
+
+    // Calculate the start of the current month
+    const now = new Date();
+    const startOfMonth = new Date(now.getFullYear(), now.getMonth(), 1).toISOString();
+
+    const messageCount = await allMsgCollection.countDocuments({
+      email: email,
+      postTime: { $gte: startOfMonth }
+    });
 
     if (user?.membership !== 'member' && messageCount >= 5) {
-      return res.status(403).send({ message: 'You have reached the maximum number of posts allowed.' });
+      return res.status(403).send({ message: 'Free users can only publish 5 posts per month. Upgrade to post limitlessly!' });
     }
 
     msg.postTime = new Date().toISOString();
