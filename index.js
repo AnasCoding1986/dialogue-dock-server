@@ -294,7 +294,7 @@ async function run() {
     res.send(result);
   });
 
-  app.delete('/allMsg/:id', async (req, res) => {
+  app.delete('/allMsg/:id', verifyToken, verifyAdmin, async (req, res) => {
     const id = req.params.id;
     const result = await allMsgCollection.deleteOne({ _id: new ObjectId(id) });
     res.send(result);
