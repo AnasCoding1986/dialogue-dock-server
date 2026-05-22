@@ -23,6 +23,15 @@ try {
   console.error("Failed to set custom DNS servers", e);
 }
 
+// Global error handlers to prevent crashes
+process.on('unhandledRejection', (reason, promise) => {
+  console.error('Unhandled Rejection at:', promise, 'reason:', reason);
+});
+
+process.on('uncaughtException', (err) => {
+  console.error('Uncaught Exception thrown:', err);
+});
+
 // Middleware
 app.use(cors({
   origin: ['http://localhost:5173', 'http://localhost:5174', 'http://localhost:3000', 'https://dialoguedock.vercel.app'],
@@ -64,6 +73,10 @@ async function run() {
       // Wait 5 seconds before retrying
       await new Promise(res => setTimeout(res, 5000));
     }
+  }
+
+  if (!connected) {
+    console.error("Server starting without DB connection...");
   }
 
   const userCollection = client.db("DialogueDock").collection("users");
