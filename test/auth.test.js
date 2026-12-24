@@ -17,9 +17,13 @@ const collection = (name) => {
     findOne: async (q) => rows.find((d) => match(d, q)) ?? null,
     insertOne: async (d) => { rows.push({ _id: id(900 + rows.length), ...d }); return { insertedId: 'x' }; },
     updateOne: async (q, u) => { const d = rows.find((r) => match(r, q)); if (d) Object.assign(d, u.$set); return { modifiedCount: d ? 1 : 0 }; },
+    deleteMany: async (q) => { for (let i = rows.length - 1; i >= 0; i--) if (match(rows[i], q)) rows.splice(i, 1); return {}; },
     deleteOne: async (q) => { const i = rows.findIndex((r) => match(r, q)); if (i >= 0) rows.splice(i, 1); return { deletedCount: i >= 0 ? 1 : 0 }; },
-    countDocuments: async () => 0,
-    find: () => ({ toArray: async () => rows }),
+    countDocuments: async (q = {}) => rows.filter((r) => match(r, q)).length,
+    find: (q = {}) => {
+      const cursor = { sort: () => cursor, skip: () => cursor, limit: () => cursor, toArray: async () => rows.filter((r) => match(r, q)) };
+      return cursor;
+    },
   };
 };
 class MongoClient {
@@ -118,4 +122,41 @@ test('the server sets the price', async () => {
   await call('POST', '/create-payment-intent', { price: 0.01 }, 'user@x.com');
   assert.equal(created.amount, 10000);
   assert.equal(created.metadata.email, 'user@x.com');
+});
+
+test('the comment count follows adds and deletes, and replies go with their parent', async () => {
+  store.allMsg.push({ _id: id(12), email: 'someone@x.com', commentsCount: 7 });
+  const post = store.allMsg.at(-1);
+  await call('POST', '/comments', { postId: id(12), text: 'a' }, 'user@x.com');
+  assert.equal(post.commentsCount, 1);
+  const parent = store.comments.at(-1);
+  parent._id = id(30);
+  await call('POST', '/comments', { postId: id(12), parentId: id(30), text: 'b' }, 'admin@x.com');
+  assert.equal(post.commentsCount, 2);
+  assert.equal((await call('DELETE', `/comments/${id(30)}`, null, 'user@x.com')).status, 200);
+  assert.equal(post.commentsCount, 0);
+  assert.equal(store.comments.some((c) => c.postId === id(12)), false);
+});
+
+test('emails are not exposed to visitors or other users', async () => {
+  await call('POST', '/comments', { postId: id(12), text: 'c' }, 'user@x.com');
+  const posts = await call('GET', '/allMsg');
+  const one = await call('GET', `/allMsg/${id(12)}`);
+  const comments = await call('GET', `/comments?postId=${id(12)}`);
+  assert.doesNotMatch(JSON.stringify([posts.body, one.body, comments.body]), /@x\.com/);
+  assert.equal(comments.body[0].isMine, false);
+  assert.equal((await call('GET', `/comments?postId=${id(12)}`, null, 'user@x.com')).body[0].isMine, true);
+  assert.deepEqual((await call('GET', '/users', null, 'user@x.com')).body.map((u) => u.email), ['user@x.com']);
+  assert.ok((await call('GET', '/users', null, 'admin@x.com')).body.length > 1);
+});
+
+test('my posts returns only my own', async () => {
+  const mine = await call('GET', '/allMsg/mine', null, 'someone@x.com');
+  assert.ok(mine.body.length > 0 && mine.body.every((p) => p.email === 'someone@x.com'));
+  assert.equal((await call('GET', '/allMsg/mine')).status, 401);
+});
+
+test('odd input gets an answer instead of hanging', async () => {
+  assert.equal((await call('GET', '/allMsg/not-an-id')).status, 400);
+  assert.equal((await call('GET', '/allMsg?search=(((')).status, 200);
 });

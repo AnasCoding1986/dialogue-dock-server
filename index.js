@@ -127,6 +127,23 @@ async function run() {
     });
   };
 
+  // Reads the caller's email when a valid token is sent, without requiring one.
+  const callerEmail = (req) => {
+    try {
+      return jwt.verify(req.headers.authorization.split(' ')[1], process.env.ACCESS_TOKEN_SECRET).email;
+    } catch (err) {
+      return null;
+    }
+  };
+
+  // A malformed ID would otherwise throw inside a handler and leave the request hanging.
+  app.param('id', (req, res, next, id) => {
+    if (!ObjectId.isValid(id)) {
+      return res.status(400).send({ message: 'invalid id' });
+    }
+    next();
+  });
+
   // Middleware to verify admin (allows both admin and superadmin)
   const verifyAdmin = async (req, res, next) => {
     const email = req.decoded.email;
@@ -153,8 +170,10 @@ async function run() {
     return user?.role === 'admin' || user?.role === 'superadmin';
   };
 
+  // Admins see everyone, other users see only their own record.
   app.get('/users', verifyToken, async (req, res) => {
-    const users = await userCollection.find().toArray();
+    const query = (await isAdminEmail(req.decoded.email)) ? {} : { email: req.decoded.email };
+    const users = await userCollection.find(query).toArray();
     res.send(users);
   });
 
@@ -259,12 +278,27 @@ async function run() {
     res.send({ totalUsers, totalPosts, totalComments, totalAdmins, totalMembers });
   });
 
+  // The stored count is always recalculated, so it cannot drift when comments are deleted.
+  const syncCommentsCount = async (postId) => {
+    if (!ObjectId.isValid(postId)) return null;
+    const commentsCount = await commentsCollection.countDocuments({ postId: String(postId) });
+    return allMsgCollection.updateOne({ _id: new ObjectId(postId) }, { $set: { commentsCount } });
+  };
+
+  // Author emails stay private in public responses.
+  const withoutEmail = (post) => {
+    if (!post) return post;
+    const { email, ...rest } = post;
+    return rest;
+  };
+
   // allMsg routes
   app.get('/allMsg', async (req, res) => {
     const page = parseInt(req.query.page) || 1;
-    const limit = parseInt(req.query.limit) || 10;
-    const skip = (page - 1) * limit;
-    const search = req.query.search || "";
+    const limit = Math.min(parseInt(req.query.limit) || 10, 100);
+    const skip = (Math.max(page, 1) - 1) * limit;
+    // Escaped so the search text is matched literally, not run as a pattern.
+    const search = String(req.query.search || "").replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     const sort = req.query.sort || "newest";
 
     let filter = {};
@@ -292,22 +326,31 @@ async function run() {
     const total = await allMsgCollection.countDocuments(filter);
 
     res.send({
-      messages: allMessages,
+      messages: allMessages.map(withoutEmail),
       totalPages: Math.ceil(total / limit),
       currentPage: page,
       totalMessages: total
     });
   });
 
+  // Every post by the signed-in user, not just the latest page
+  app.get('/allMsg/mine', verifyToken, async (req, res) => {
+    const posts = await allMsgCollection.find({ email: req.decoded.email }).sort({ postTime: -1 }).toArray();
+    res.send(posts);
+  });
+
   app.get('/allMsg/:id', async (req, res) => {
     const id = req.params.id;
     const message = await allMsgCollection.findOne({ _id: new ObjectId(id) });
-    res.send(message);
+    res.send(withoutEmail(message));
   });
 
   // Add this new route for message count by email
   app.get('/allMsg/count/:email', verifyToken, async (req, res) => {
     const email = req.params.email;
+    if (email !== req.decoded.email) {
+      return res.status(403).send({ message: 'forbidden access' });
+    }
     const count = await allMsgCollection.countDocuments({ email });
     res.send({ count });
   });
@@ -333,7 +376,7 @@ async function run() {
     msg.email = email;
     msg.postTime = new Date().toISOString();
     const result = await allMsgCollection.insertOne(msg);
-    io.emit('new-post', msg);
+    io.emit('new-post', withoutEmail(msg));
     res.send(result);
   });
 
@@ -353,7 +396,7 @@ async function run() {
 
   app.patch('/allMsg/commentsCount/:id', verifyToken, async (req, res) => {
     const id = req.params.id;
-    const result = await allMsgCollection.updateOne({ _id: new ObjectId(id) }, { $inc: { commentsCount: 1 } });
+    const result = await syncCommentsCount(id);
     res.send(result);
   });
 
@@ -365,6 +408,7 @@ async function run() {
       return res.status(403).send({ message: 'forbidden access' });
     }
     const result = await allMsgCollection.deleteOne({ _id: new ObjectId(id) });
+    await commentsCollection.deleteMany({ postId: id });
     res.send(result);
   });
 
@@ -376,13 +420,16 @@ async function run() {
       query.postId = req.query.postId;
     }
     const allComments = await commentsCollection.find(query).toArray();
-    res.send(allComments);
+    const me = callerEmail(req);
+    res.send(allComments.map(({ userEmail, ...comment }) => ({ ...comment, isMine: !!me && userEmail === me })));
   });
 
   app.post('/comments', verifyToken, async (req, res) => {
     const comment = { ...req.body, userEmail: req.decoded.email };
     const result = await commentsCollection.insertOne(comment);
-    io.emit('new-comment', comment);
+    await syncCommentsCount(comment.postId);
+    const { userEmail, ...publicComment } = comment;
+    io.emit('new-comment', publicComment);
     res.send(result);
   });
 
@@ -394,6 +441,11 @@ async function run() {
       return res.status(403).send({ message: 'forbidden access' });
     }
     const result = await commentsCollection.deleteOne({ _id: new ObjectId(id) });
+    if (comment) {
+      // Replies are only shown under their parent, so they go with it.
+      await commentsCollection.deleteMany({ parentId: id });
+      await syncCommentsCount(comment.postId);
+    }
     res.send(result);
   });
 
