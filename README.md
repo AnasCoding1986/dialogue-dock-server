@@ -10,7 +10,7 @@
 [![Stripe](https://img.shields.io/badge/Stripe-Payments-635BFF?logo=stripe&logoColor=white)](https://stripe.com/)
 [![Vercel](https://img.shields.io/badge/Deployed%20on-Vercel-000?logo=vercel&logoColor=white)](https://vercel.com/)
 
-🔗 **Live API Base URL:** `https://y-blush-three.vercel.app`
+🔗 **Live API Base URL:** `https://dialoguedockserver.vercel.app`
 
 </div>
 
@@ -102,11 +102,11 @@ All collections live in the **`DialogueDock`** MongoDB database:
 
 | Method | Endpoint | Auth | Description |
 |---|---|---|---|
-| `GET` | `/users` | `verifyToken` | Get all users |
+| `GET` | `/users` | `verifyToken` | All users for admins, only your own record otherwise |
 | `GET` | `/users/admin/:email` | `verifyToken` | Check if a user is admin/superadmin by email. Returns `{ admin, role }` |
 | `GET` | `/users/role/:email` | `verifyToken` | Get full role info for a user. Returns `{ role, isAdmin, isSuperAdmin, membership }` |
 | `POST` | `/users` | — | Register a new user (skips if email already exists) |
-| `PATCH` | `/users/:email` | `verifyToken` | Upgrade a user's membership to `"member"` |
+| `PATCH` | `/users/:email` | `verifyToken` | Upgrade your own membership after Stripe confirms `{ paymentIntentId }` was paid in full |
 | `PATCH` | `/users/admin/:id` | `verifyToken` + `verifyAdmin` | Promote a user to `admin` role (cannot promote superadmin) |
 | `PATCH` | `/users/remove-admin/:id` | `verifyToken` + `verifySuperAdmin` | Demote an admin back to regular user (super admin only) |
 
@@ -119,13 +119,14 @@ All collections live in the **`DialogueDock`** MongoDB database:
 | `GET` | `/allMsg` | — | Get paginated posts. Supports `?page`, `?limit`, `?search`, `?sort=newest\|popular` |
 | `GET` | `/allMsg/:id` | — | Get a single post by MongoDB `_id` |
 | `GET` | `/allMsg/count/:email` | `verifyToken` | Get the post count for a specific user (used to enforce free-tier limit) |
-| `POST` | `/allMsg` | `verifyToken` | Create a new post. Free users are limited to **5 posts** |
-| `PATCH` | `/allMsg/upvote/:id` | — | Increment the upvote count by 1 |
-| `PATCH` | `/allMsg/downvote/:id` | — | Increment the downvote count by 1 |
-| `PATCH` | `/allMsg/commentsCount/:id` | — | Increment the comment counter on a post |
-| `DELETE` | `/allMsg/:id` | — | Delete a post by `_id` |
+| `GET` | `/allMsg/mine` | `verifyToken` | Every post by the signed-in user |
+| `POST` | `/allMsg` | `verifyToken` | Create a new post. Free users are limited to **5 posts per month** |
+| `PATCH` | `/allMsg/upvote/:id` | `verifyToken` | Increment the upvote count by 1 |
+| `PATCH` | `/allMsg/downvote/:id` | `verifyToken` | Increment the downvote count by 1 |
+| `PATCH` | `/allMsg/commentsCount/:id` | `verifyToken` | Recalculate a post's comment count |
+| `DELETE` | `/allMsg/:id` | `verifyToken` | Delete your own post, or any post as an admin |
 
-> **Free-tier limit:** Users without `membership: "member"` can create a maximum of **5 posts**.  
+> **Free-tier limit:** Users without `membership: "member"` can create a maximum of **5 posts per month**.  
 > **Real-time:** `POST /allMsg` emits a `new-post` Socket.io event to all connected clients.
 
 ---
@@ -135,8 +136,8 @@ All collections live in the **`DialogueDock`** MongoDB database:
 | Method | Endpoint | Auth | Description |
 |---|---|---|---|
 | `GET` | `/comments` | — | Get all comments. Filter by post using `?postId=<id>` |
-| `POST` | `/comments` | — | Add a new comment. Emits `new-comment` Socket.io event |
-| `DELETE` | `/comments/:id` | `verifyToken` | Delete a comment by `_id` |
+| `POST` | `/comments` | `verifyToken` | Add a new comment. Emits `new-comment` Socket.io event |
+| `DELETE` | `/comments/:id` | `verifyToken` | Delete your own comment, or any comment as an admin. Replies go with it |
 
 ---
 
@@ -145,7 +146,7 @@ All collections live in the **`DialogueDock`** MongoDB database:
 | Method | Endpoint | Auth | Description |
 |---|---|---|---|
 | `GET` | `/notification` | — | Get all announcements |
-| `POST` | `/notification` | — | Create a new announcement. Emits `new-notification` Socket.io event |
+| `POST` | `/notification` | `verifyToken` + `verifyAdmin` | Create a new announcement. Emits `new-notification` Socket.io event |
 
 ---
 
@@ -153,7 +154,7 @@ All collections live in the **`DialogueDock`** MongoDB database:
 
 | Method | Endpoint | Auth | Description |
 |---|---|---|---|
-| `POST` | `/create-payment-intent` | — | Creates a Stripe PaymentIntent. Send `{ price }` in the body. Returns `{ clientSecret }` |
+| `POST` | `/create-payment-intent` | `verifyToken` | Creates a Stripe PaymentIntent. The server sets the price. Returns `{ clientSecret }` |
 
 ---
 
@@ -166,6 +167,8 @@ All collections live in the **`DialogueDock`** MongoDB database:
 ---
 
 ## ⚡ Real-time Events (Socket.io)
+
+The server emits these events. The hosted demo runs on serverless functions, so its client refreshes by polling instead.
 
 | Event (emitted) | Triggered by | Payload |
 |---|---|---|
@@ -244,7 +247,7 @@ The server accepts cross-origin requests from the following origins:
 http://localhost:5173   (Vite dev server)
 http://localhost:5174
 http://localhost:3000
-https://y-blush-three.vercel.app  (Production client)
+https://dialoguedockserver.vercel.app  (Production client)
 ```
 
 To add additional origins, update the `origin` array in the `cors()` middleware in `index.js`.
