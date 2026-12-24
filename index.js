@@ -13,7 +13,15 @@ const cors = require('cors');
 const jwt = require('jsonwebtoken');
 require('dotenv').config();
 const stripe = require("stripe")(process.env.STRIPE_SECRET_KEY);
+const { initializeApp } = require('firebase-admin/app');
+const { getAuth } = require('firebase-admin/auth');
 const port = process.env.PORT || 5000;
+
+// Verifying ID tokens only needs the (public) project ID, not a service account.
+initializeApp({ projectId: process.env.FIREBASE_PROJECT_ID || 'dialoguedock-f470b' });
+
+// Set on the server so the browser cannot choose what a membership costs.
+const MEMBERSHIP_PRICE_CENTS = 10000;
 const dns = require('dns');
 // Use Google Public DNS to bypass potential local DNS issues
 try {
@@ -85,9 +93,22 @@ async function run() {
   const commentsCollection = client.db("DialogueDock").collection("comments");
 
   // JWT related
+  // Issues an API token only to someone who proves their identity with a Firebase ID token.
   app.post('/jwt', async (req, res) => {
-    const user = req.body;
-    const token = jwt.sign(user, process.env.ACCESS_TOKEN_SECRET, { expiresIn: '1h' });
+    const { idToken } = req.body || {};
+    if (typeof idToken !== 'string' || !idToken) {
+      return res.status(401).send({ message: 'unauthorized access' });
+    }
+    let email;
+    try {
+      ({ email } = await getAuth().verifyIdToken(idToken));
+    } catch (err) {
+      return res.status(401).send({ message: 'unauthorized access' });
+    }
+    if (!email) {
+      return res.status(401).send({ message: 'unauthorized access' });
+    }
+    const token = jwt.sign({ email }, process.env.ACCESS_TOKEN_SECRET, { expiresIn: '1h' });
     res.send({ token });
   });
 
@@ -127,6 +148,11 @@ async function run() {
   };
 
   // Users routes
+  const isAdminEmail = async (email) => {
+    const user = await userCollection.findOne({ email });
+    return user?.role === 'admin' || user?.role === 'superadmin';
+  };
+
   app.get('/users', verifyToken, async (req, res) => {
     const users = await userCollection.find().toArray();
     res.send(users);
@@ -162,8 +188,13 @@ async function run() {
   });
 
   app.post('/users', async (req, res) => {
-    const user = req.body;
-    const existingUser = await userCollection.findOne({ email: user.email });
+    // Copy known fields only, so role and membership can never be set from the request.
+    const { name, email, photo } = req.body || {};
+    if (typeof email !== 'string' || !email) {
+      return res.status(400).send({ message: 'email is required' });
+    }
+    const user = { name, email, photo };
+    const existingUser = await userCollection.findOne({ email });
     if (existingUser) {
       return res.send({ message: 'user already exists', insertedId: null });
     }
@@ -173,6 +204,24 @@ async function run() {
 
   app.patch('/users/:email', verifyToken, async (req, res) => {
     const email = req.params.email;
+    if (email !== req.decoded.email) {
+      return res.status(403).send({ message: 'forbidden access' });
+    }
+    // Confirm with Stripe that this user really paid the full price.
+    const { paymentIntentId } = req.body || {};
+    if (typeof paymentIntentId !== 'string' || !paymentIntentId) {
+      return res.status(400).send({ message: 'paymentIntentId is required' });
+    }
+    let payment;
+    try {
+      payment = await stripe.paymentIntents.retrieve(paymentIntentId);
+    } catch (err) {
+      return res.status(400).send({ message: 'payment not found' });
+    }
+    if (payment.status !== 'succeeded' || payment.amount !== MEMBERSHIP_PRICE_CENTS
+      || payment.currency !== 'usd' || payment.metadata?.email !== email) {
+      return res.status(402).send({ message: 'payment not completed' });
+    }
     const result = await userCollection.updateOne({ email }, { $set: { membership: 'member' } });
     res.send(result);
   });
@@ -281,34 +330,40 @@ async function run() {
       return res.status(403).send({ message: 'Free users can only publish 5 posts per month. Upgrade to post limitlessly!' });
     }
 
+    msg.email = email;
     msg.postTime = new Date().toISOString();
     const result = await allMsgCollection.insertOne(msg);
     io.emit('new-post', msg);
     res.send(result);
   });
 
-  app.patch('/allMsg/upvote/:id', async (req, res) => {
+  app.patch('/allMsg/upvote/:id', verifyToken, async (req, res) => {
     const id = req.params.id;
     const result = await allMsgCollection.updateOne({ _id: new ObjectId(id) }, { $inc: { upvote: 1 } });
     io.emit('vote-update', { id, type: 'upvote' });
     res.send(result);
   });
 
-  app.patch('/allMsg/downvote/:id', async (req, res) => {
+  app.patch('/allMsg/downvote/:id', verifyToken, async (req, res) => {
     const id = req.params.id;
     const result = await allMsgCollection.updateOne({ _id: new ObjectId(id) }, { $inc: { downvote: 1 } });
     io.emit('vote-update', { id, type: 'downvote' });
     res.send(result);
   });
 
-  app.patch('/allMsg/commentsCount/:id', async (req, res) => {
+  app.patch('/allMsg/commentsCount/:id', verifyToken, async (req, res) => {
     const id = req.params.id;
     const result = await allMsgCollection.updateOne({ _id: new ObjectId(id) }, { $inc: { commentsCount: 1 } });
     res.send(result);
   });
 
-  app.delete('/allMsg/:id', verifyToken, verifyAdmin, async (req, res) => {
+  // Authors can delete their own posts, admins can delete any.
+  app.delete('/allMsg/:id', verifyToken, async (req, res) => {
     const id = req.params.id;
+    const post = await allMsgCollection.findOne({ _id: new ObjectId(id) });
+    if (post?.email !== req.decoded.email && !(await isAdminEmail(req.decoded.email))) {
+      return res.status(403).send({ message: 'forbidden access' });
+    }
     const result = await allMsgCollection.deleteOne({ _id: new ObjectId(id) });
     res.send(result);
   });
@@ -324,15 +379,20 @@ async function run() {
     res.send(allComments);
   });
 
-  app.post('/comments', async (req, res) => {
-    const comment = req.body;
+  app.post('/comments', verifyToken, async (req, res) => {
+    const comment = { ...req.body, userEmail: req.decoded.email };
     const result = await commentsCollection.insertOne(comment);
     io.emit('new-comment', comment);
     res.send(result);
   });
 
+  // Authors can delete their own comments, admins can delete any.
   app.delete('/comments/:id', verifyToken, async (req, res) => {
     const id = req.params.id;
+    const comment = await commentsCollection.findOne({ _id: new ObjectId(id) });
+    if (comment?.userEmail !== req.decoded.email && !(await isAdminEmail(req.decoded.email))) {
+      return res.status(403).send({ message: 'forbidden access' });
+    }
     const result = await commentsCollection.deleteOne({ _id: new ObjectId(id) });
     res.send(result);
   });
@@ -343,7 +403,7 @@ async function run() {
     res.send(notifications);
   });
 
-  app.post('/notification', async (req, res) => {
+  app.post('/notification', verifyToken, verifyAdmin, async (req, res) => {
     const notification = req.body;
     const result = await notificationCollection.insertOne(notification);
     io.emit('new-notification', notification);
@@ -351,13 +411,12 @@ async function run() {
   });
 
   // Payment intent route
-  app.post("/create-payment-intent", async (req, res) => {
-    const { price } = req.body;
-    const amount = parseInt(price * 100);
+  app.post("/create-payment-intent", verifyToken, async (req, res) => {
     const paymentIntent = await stripe.paymentIntents.create({
-      amount,
+      amount: MEMBERSHIP_PRICE_CENTS,
       currency: "usd",
-      payment_method_types: ['card']
+      payment_method_types: ['card'],
+      metadata: { email: req.decoded.email }
     });
     res.send({ clientSecret: paymentIntent.client_secret });
   });

@@ -94,7 +94,7 @@ All collections live in the **`DialogueDock`** MongoDB database:
 
 | Method | Endpoint | Auth | Description |
 |---|---|---|---|
-| `POST` | `/jwt` | — | Issues a signed JWT. Send `{ email }` in the body. Returns `{ token }` |
+| `POST` | `/jwt` | — | Checks the Firebase ID token sent as `{ idToken }` and issues a signed JWT. Returns `{ token }` |
 
 ---
 
@@ -292,3 +292,11 @@ Set all environment variables from `.env` in your **Vercel project settings → 
 ## 📄 License
 
 This project is for educational and portfolio purposes.
+
+## Tests
+
+```bash
+npm test
+```
+
+The tests run the real server with in-memory stand-ins for MongoDB, Stripe and Firebase, and cover sign-in, roles, ownership and membership payments.
