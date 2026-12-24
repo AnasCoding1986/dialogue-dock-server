@@ -1,0 +1,121 @@
+// Runs the real server against in-memory stand-ins for MongoDB, Stripe and Firebase.
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const Module = require('node:module');
+const jwt = require('jsonwebtoken');
+
+process.env.ACCESS_TOKEN_SECRET = 'test-secret';
+process.env.STRIPE_SECRET_KEY = 'unused';
+process.env.PORT = '5099';
+
+const store = { users: [], allMsg: [], comments: [], notification: [] };
+const id = (n) => String(n).padStart(24, '0');
+const match = (doc, q) => Object.entries(q).every(([k, v]) => String(doc[k]) === String(v));
+const collection = (name) => {
+  const rows = (store[name] ??= []);
+  return {
+    findOne: async (q) => rows.find((d) => match(d, q)) ?? null,
+    insertOne: async (d) => { rows.push({ _id: id(900 + rows.length), ...d }); return { insertedId: 'x' }; },
+    updateOne: async (q, u) => { const d = rows.find((r) => match(r, q)); if (d) Object.assign(d, u.$set); return { modifiedCount: d ? 1 : 0 }; },
+    deleteOne: async (q) => { const i = rows.findIndex((r) => match(r, q)); if (i >= 0) rows.splice(i, 1); return { deletedCount: i >= 0 ? 1 : 0 }; },
+    countDocuments: async () => 0,
+    find: () => ({ toArray: async () => rows }),
+  };
+};
+class MongoClient {
+  async connect() {}
+  db() { return { collection, command: async () => ({}) }; }
+}
+const payments = {
+  paid: { status: 'succeeded', amount: 10000, currency: 'usd', metadata: { email: 'user@x.com' } },
+  cheap: { status: 'succeeded', amount: 100, currency: 'usd', metadata: { email: 'user@x.com' } },
+  other: { status: 'succeeded', amount: 10000, currency: 'usd', metadata: { email: 'someone@x.com' } },
+};
+let created;
+const stubs = {
+  mongodb: { ...require('mongodb'), MongoClient },
+  stripe: () => ({ paymentIntents: {
+    retrieve: async (key) => { if (!payments[key]) throw new Error('missing'); return payments[key]; },
+    create: async (args) => { created = args; return { client_secret: 's' }; },
+  } }),
+  'firebase-admin/app': { initializeApp() {} },
+  'firebase-admin/auth': { getAuth: () => ({ verifyIdToken: async (t) => {
+    if (!t.startsWith('ok:')) throw new Error('bad token');
+    return { email: t.slice(3) };
+  } }) },
+};
+const load = Module._load;
+Module._load = function (name, ...rest) { return stubs[name] ?? load.call(this, name, ...rest); };
+require('../index.js');
+
+const call = async (method, path, body, email) => {
+  const headers = { 'content-type': 'application/json' };
+  if (email) headers.authorization = `Bearer ${jwt.sign({ email }, 'test-secret')}`;
+  const res = await fetch(`http://localhost:5099${path}`, { method, headers, body: body && JSON.stringify(body) });
+  return { status: res.status, body: await res.json().catch(() => null) };
+};
+
+test.before(async () => {
+  store.users.push({ _id: id(1), email: 'admin@x.com', role: 'admin' }, { _id: id(2), email: 'user@x.com' });
+  store.allMsg.push({ _id: id(10), email: 'user@x.com' }, { _id: id(11), email: 'someone@x.com' });
+  store.comments.push({ _id: id(20), userEmail: 'user@x.com' }, { _id: id(21), userEmail: 'someone@x.com' });
+  for (let i = 0; i < 50; i++) {
+    try { await fetch('http://localhost:5099/'); return; } catch { await new Promise((r) => setTimeout(r, 50)); }
+  }
+});
+test.after(() => setImmediate(() => process.exit()));
+
+test('a token needs a valid Firebase ID token', async () => {
+  assert.equal((await call('POST', '/jwt', { email: 'admin@x.com' })).status, 401);
+  assert.equal((await call('POST', '/jwt', { idToken: 'forged' })).status, 401);
+  const ok = await call('POST', '/jwt', { idToken: 'ok:user@x.com', email: 'admin@x.com' });
+  assert.equal(jwt.verify(ok.body.token, 'test-secret').email, 'user@x.com');
+});
+
+test('sign-up cannot set a role or membership', async () => {
+  await call('POST', '/users', { email: 'new@x.com', name: 'N', role: 'superadmin', membership: 'member' });
+  const saved = store.users.find((u) => u.email === 'new@x.com');
+  assert.equal(saved.role, undefined);
+  assert.equal(saved.membership, undefined);
+});
+
+test('writes need a signed-in user', async () => {
+  for (const [m, p] of [['POST', '/comments'], ['POST', '/notification'], ['POST', '/create-payment-intent'],
+    ['PATCH', `/allMsg/upvote/${id(10)}`], ['PATCH', `/allMsg/downvote/${id(10)}`], ['PATCH', `/allMsg/commentsCount/${id(10)}`]]) {
+    assert.equal((await call(m, p, {})).status, 401, p);
+  }
+});
+
+test('only admins can send notifications', async () => {
+  assert.equal((await call('POST', '/notification', { a: 1 }, 'user@x.com')).status, 403);
+  assert.equal((await call('POST', '/notification', { a: 1 }, 'admin@x.com')).status, 200);
+});
+
+test('comments are saved under the signed-in email', async () => {
+  await call('POST', '/comments', { text: 'hi', userEmail: 'admin@x.com' }, 'user@x.com');
+  assert.equal(store.comments.at(-1).userEmail, 'user@x.com');
+});
+
+test('users delete only their own content, admins delete any', async () => {
+  for (const [path, own, other] of [['allMsg', 10, 11], ['comments', 20, 21]]) {
+    assert.equal((await call('DELETE', `/${path}/${id(other)}`, null, 'user@x.com')).status, 403);
+    assert.equal((await call('DELETE', `/${path}/${id(own)}`, null, 'user@x.com')).status, 200);
+    assert.equal((await call('DELETE', `/${path}/${id(other)}`, null, 'admin@x.com')).status, 200);
+  }
+});
+
+test('membership needs the full payment by the same user', async () => {
+  const patch = (body, who = 'user@x.com') => call('PATCH', '/users/user@x.com', body, who);
+  assert.equal((await patch({})).status, 400);
+  assert.equal((await patch({ paymentIntentId: 'missing' })).status, 400);
+  assert.equal((await patch({ paymentIntentId: 'cheap' })).status, 402);
+  assert.equal((await patch({ paymentIntentId: 'other' })).status, 402);
+  assert.equal((await patch({ paymentIntentId: 'paid' }, 'admin@x.com')).status, 403);
+  assert.equal((await patch({ paymentIntentId: 'paid' })).body.modifiedCount, 1);
+});
+
+test('the server sets the price', async () => {
+  await call('POST', '/create-payment-intent', { price: 0.01 }, 'user@x.com');
+  assert.equal(created.amount, 10000);
+  assert.equal(created.metadata.email, 'user@x.com');
+});
