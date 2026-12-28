@@ -68,7 +68,8 @@ const stubs = {
   'firebase-admin/app': { initializeApp() {} },
   'firebase-admin/auth': { getAuth: () => ({ verifyIdToken: async (t) => {
     if (!t.startsWith('ok:')) throw new Error('bad token');
-    return { email: t.slice(3) };
+    const [email, name] = t.slice(3).split('|');
+    return { email, name };
   } }) },
 };
 const load = Module._load;
@@ -100,7 +101,7 @@ test('a token needs a valid Firebase ID token', async () => {
 });
 
 test('sign-up cannot set a role or membership', async () => {
-  await call('POST', '/users', { email: 'new@x.com', name: 'N', role: 'superadmin', membership: 'member' });
+  await call('POST', '/users', { idToken: 'ok:new@x.com', name: 'N', role: 'superadmin', membership: 'member' });
   const saved = store.users.find((u) => u.email === 'new@x.com');
   assert.equal(saved.role, undefined);
   assert.equal(saved.membership, undefined);
@@ -258,4 +259,32 @@ test('a comment needs a real post, a real parent on that post, and uses the acco
     assert.equal((await send(bad)).status, 400, JSON.stringify(bad).slice(0, 60));
   }
   assert.equal(store.comments.length, before);
+});
+
+test('a user record needs a verified token, and the email comes from it', async () => {
+  const before = store.users.length;
+  assert.equal((await call('POST', '/users', { email: 'victim@x.com', name: 'V' })).status, 401);
+  assert.equal((await call('POST', '/users', { email: 'victim@x.com', idToken: 'forged' })).status, 401);
+  assert.equal(store.users.length, before);
+
+  const res = await call('POST', '/users', { idToken: 'ok:fresh@x.com', email: 'victim@x.com', name: 'Fresh', photo: 'f.png' });
+  assert.ok(res.body.insertedId);
+  const { _id, ...saved } = store.users.at(-1);
+  assert.deepEqual(saved, { email: 'fresh@x.com', name: 'Fresh', photo: 'f.png' });
+});
+
+test('getting an API token also saves the user, once, and keeps role and membership', async () => {
+  // Sign-up sends both requests at nearly the same time, and only the second one has the name.
+  await Promise.all([
+    call('POST', '/jwt', { idToken: 'ok:both@x.com' }),
+    call('POST', '/users', { idToken: 'ok:both@x.com', name: 'Both' }),
+    call('POST', '/jwt', { idToken: 'ok:both@x.com' }),
+  ]);
+  const saved = store.users.filter((u) => u.email === 'both@x.com');
+  assert.equal(saved.length, 1);
+  assert.equal(saved[0].name, 'Both');
+
+  Object.assign(saved[0], { role: 'admin', membership: 'member' });
+  await call('POST', '/jwt', { idToken: 'ok:both@x.com|New Name' });
+  assert.deepEqual([saved[0].name, saved[0].role, saved[0].membership], ['New Name', 'admin', 'member']);
 });

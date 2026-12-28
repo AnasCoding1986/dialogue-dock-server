@@ -1,6 +1,7 @@
 const express = require('express');
 const app = express();
 const http = require('http');
+const { createHash } = require('crypto');
 const server = http.createServer(app);
 const { Server } = require("socket.io");
 const io = new Server(server, {
@@ -96,21 +97,58 @@ async function run() {
   // Express 4 does not catch errors from async handlers, so pass them to the error handler.
   const handle = (fn) => (req, res, next) => fn(req, res, next).catch(next);
 
+  // Returns the verified claims of a Firebase ID token, or null when it proves no email.
+  const verifyIdToken = async (idToken) => {
+    if (typeof idToken !== 'string' || !idToken) return null;
+    try {
+      const claims = await getAuth().verifyIdToken(idToken);
+      return claims.email ? claims : null;
+    } catch (err) {
+      return null;
+    }
+  };
+
+  // Returns the trimmed text, or null when it is not text, is empty or is too long.
+  const cleanText = (value, max) => {
+    const text = typeof value === 'string' ? value.trim() : '';
+    return text && text.length <= max ? text : null;
+  };
+
+  // Creates the user's record, or brings its name and photo up to date.
+  // Only call this with an email taken from a verified token.
+  const saveUser = async (email, { name, photo }) => {
+    const profile = {};
+    if (cleanText(name, 100)) profile.name = cleanText(name, 100);
+    if (cleanText(photo, 2048)) profile.photo = cleanText(photo, 2048);
+
+    if (!(await userCollection.findOne({ email }))) {
+      // The ID is made from the email, so two requests at once cannot create two records.
+      const _id = new ObjectId(createHash('sha256').update(email).digest('hex').slice(0, 24));
+      try {
+        return await userCollection.insertOne({ _id, email, ...profile });
+      } catch (err) {
+        if (err.code !== 11000) throw err;
+      }
+    }
+    if (Object.keys(profile).length) {
+      await userCollection.updateOne({ email }, { $set: profile });
+    }
+    return { message: 'user already exists', insertedId: null };
+  };
+
   // JWT related
   // Issues an API token only to someone who proves their identity with a Firebase ID token.
   app.post('/jwt', async (req, res) => {
-    const { idToken } = req.body || {};
-    if (typeof idToken !== 'string' || !idToken) {
+    const claims = await verifyIdToken(req.body?.idToken);
+    if (!claims) {
       return res.status(401).send({ message: 'unauthorized access' });
     }
-    let email;
+    const { email } = claims;
+    // Older versions of the site call POST /users without a token, so their users are saved here.
     try {
-      ({ email } = await getAuth().verifyIdToken(idToken));
+      await saveUser(email, { name: claims.name, photo: claims.picture });
     } catch (err) {
-      return res.status(401).send({ message: 'unauthorized access' });
-    }
-    if (!email) {
-      return res.status(401).send({ message: 'unauthorized access' });
+      console.error('Could not save the user record:', err.message);
     }
     const token = jwt.sign({ email }, process.env.ACCESS_TOKEN_SECRET, { expiresIn: '1h' });
     res.send({ token });
@@ -210,20 +248,17 @@ async function run() {
     });
   });
 
-  app.post('/users', async (req, res) => {
-    // Copy known fields only, so role and membership can never be set from the request.
-    const { name, email, photo } = req.body || {};
-    if (typeof email !== 'string' || !email) {
-      return res.status(400).send({ message: 'email is required' });
+  // The email comes from the Firebase ID token, so people can only save their own record.
+  app.post('/users', handle(async (req, res) => {
+    const claims = await verifyIdToken(req.body?.idToken);
+    if (!claims) {
+      return res.status(401).send({ message: 'unauthorized access' });
     }
-    const user = { name, email, photo };
-    const existingUser = await userCollection.findOne({ email });
-    if (existingUser) {
-      return res.send({ message: 'user already exists', insertedId: null });
-    }
-    const result = await userCollection.insertOne(user);
-    res.send(result);
-  });
+    // Right after sign-up the token does not have the name yet, so the request can send it.
+    // Role and membership are never read from the request.
+    const { name, photo } = req.body;
+    res.send(await saveUser(claims.email, { name: name || claims.name, photo: photo || claims.picture }));
+  }));
 
   app.patch('/users/:email', verifyToken, async (req, res) => {
     const email = req.params.email;
@@ -298,12 +333,6 @@ async function run() {
 
   // Longest text accepted, in characters.
   const LIMITS = { title: 200, text: 10000, tag: 50, comment: 5000 };
-
-  // Returns the trimmed text, or null when it is not text, is empty or is too long.
-  const cleanText = (value, max) => {
-    const text = typeof value === 'string' ? value.trim() : '';
-    return text && text.length <= max ? text : null;
-  };
 
   // The name and photo shown with a post or comment come from the account, never from the request.
   const authorOf = (user) => ({ name: user?.name || 'DialogueDock user', photo: user?.photo || '' });
