@@ -11,12 +11,35 @@ process.env.PORT = '5099';
 const store = { users: [], allMsg: [], comments: [], notification: [] };
 const id = (n) => String(n).padStart(24, '0');
 const match = (doc, q) => Object.entries(q).every(([k, v]) => String(doc[k]) === String(v));
+const indexes = {};
+let lastId = 900;
+// Like MongoDB: _id is always unique, other fields only after a unique index is created.
+const assertUnique = (name, rows, doc) => {
+  for (const fields of [['_id'], ...(indexes[name] ?? [])]) {
+    if (rows.some((r) => fields.every((f) => String(r[f]) === String(doc[f])))) {
+      throw Object.assign(new Error('duplicate key'), { code: 11000 });
+    }
+  }
+};
 const collection = (name) => {
   const rows = (store[name] ??= []);
   return {
+    createIndex: async (keys, { unique } = {}) => { if (unique) (indexes[name] ??= []).push(Object.keys(keys)); },
     findOne: async (q) => rows.find((d) => match(d, q)) ?? null,
-    insertOne: async (d) => { rows.push({ _id: id(900 + rows.length), ...d }); return { insertedId: 'x' }; },
-    updateOne: async (q, u) => { const d = rows.find((r) => match(r, q)); if (d) Object.assign(d, u.$set); return { modifiedCount: d ? 1 : 0 }; },
+    insertOne: async (d) => {
+      const doc = { _id: id(++lastId), ...d };
+      assertUnique(name, rows, doc);
+      rows.push(doc);
+      return { insertedId: 'x' };
+    },
+    updateOne: async (q, u) => {
+      const d = rows.find((r) => match(r, q));
+      if (d) {
+        Object.assign(d, u.$set);
+        for (const [k, n] of Object.entries(u.$inc ?? {})) d[k] = (d[k] ?? 0) + n;
+      }
+      return { matchedCount: d ? 1 : 0, modifiedCount: d ? 1 : 0 };
+    },
     deleteMany: async (q) => { for (let i = rows.length - 1; i >= 0; i--) if (match(rows[i], q)) rows.splice(i, 1); return {}; },
     deleteOne: async (q) => { const i = rows.findIndex((r) => match(r, q)); if (i >= 0) rows.splice(i, 1); return { deletedCount: i >= 0 ? 1 : 0 }; },
     countDocuments: async (q = {}) => rows.filter((r) => match(r, q)).length,
@@ -159,4 +182,35 @@ test('my posts returns only my own', async () => {
 test('odd input gets an answer instead of hanging', async () => {
   assert.equal((await call('GET', '/allMsg/not-an-id')).status, 400);
   assert.equal((await call('GET', '/allMsg?search=(((')).status, 200);
+});
+
+test('one vote per user per post, and changing sides moves the vote', async () => {
+  const _id = 'abcdef'.padStart(24, '0');
+  const post = { _id, email: 'someone@x.com', upvote: 7, downvote: 2 };
+  store.allMsg.push(post);
+  const vote = (type, who, key = _id) => call('PATCH', `/allMsg/${type}/${key}`, null, who);
+  const totals = () => [post.upvote, post.downvote];
+
+  assert.equal((await vote('upvote', 'user@x.com')).body.modifiedCount, 1);
+  assert.deepEqual(totals(), [8, 2]);
+  assert.equal((await vote('upvote', 'user@x.com')).status, 409);
+  assert.equal((await vote('upvote', 'user@x.com', _id.toUpperCase())).status, 409);
+  assert.deepEqual(totals(), [8, 2]);
+
+  assert.equal((await vote('downvote', 'user@x.com')).body.moved, true);
+  assert.deepEqual(totals(), [7, 3]);
+  assert.equal((await vote('downvote', 'user@x.com')).status, 409);
+
+  assert.equal((await vote('upvote', 'admin@x.com')).status, 200);
+  assert.deepEqual(totals(), [8, 3]);
+  assert.equal((await vote('upvote', 'user@x.com', id(999999))).status, 404);
+});
+
+test('quick repeated clicks count once, backed by a unique index', async () => {
+  const post = { _id: id(41), email: 'someone@x.com', upvote: 0, downvote: 0 };
+  store.allMsg.push(post);
+  const clicks = await Promise.all(Array.from({ length: 5 }, () => call('PATCH', `/allMsg/upvote/${id(41)}`, null, 'user@x.com')));
+  assert.equal(clicks.filter((c) => c.status === 200).length, 1);
+  assert.equal(post.upvote, 1);
+  assert.deepEqual(indexes.votes, [['postId', 'email']]);
 });

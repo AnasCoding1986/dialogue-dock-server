@@ -91,6 +91,10 @@ async function run() {
   const allMsgCollection = client.db("DialogueDock").collection("allMsg");
   const notificationCollection = client.db("DialogueDock").collection("notification");
   const commentsCollection = client.db("DialogueDock").collection("comments");
+  const votesCollection = client.db("DialogueDock").collection("votes");
+
+  // Express 4 does not catch errors from async handlers, so pass them to the error handler.
+  const handle = (fn) => (req, res, next) => fn(req, res, next).catch(next);
 
   // JWT related
   // Issues an API token only to someone who proves their identity with a Firebase ID token.
@@ -380,19 +384,58 @@ async function run() {
     res.send(result);
   });
 
-  app.patch('/allMsg/upvote/:id', verifyToken, async (req, res) => {
-    const id = req.params.id;
-    const result = await allMsgCollection.updateOne({ _id: new ObjectId(id) }, { $inc: { upvote: 1 } });
-    io.emit('vote-update', { id, type: 'upvote' });
-    res.send(result);
+  // The database allows one vote per user per post. Voting waits for this index, and a
+  // failed attempt is retried on the next vote, so votes are never saved without it.
+  let votesIndex = null;
+  const ensureVotesIndex = () => {
+    votesIndex ??= votesCollection.createIndex({ postId: 1, email: 1 }, { unique: true })
+      .catch((err) => { votesIndex = null; throw err; });
+    return votesIndex;
+  };
+
+  const vote = (type, other) => handle(async (req, res) => {
+    await ensureVotesIndex();
+    const _id = new ObjectId(req.params.id);
+    if (!(await allMsgCollection.findOne({ _id }))) {
+      return res.status(404).send({ message: 'post not found' });
+    }
+
+    // Taken from the ObjectId, so one post always has one spelling.
+    const key = { postId: _id.toString(), email: req.decoded.email };
+    const moveVote = async () => {
+      const { modifiedCount } = await votesCollection.updateOne({ ...key, type: other }, { $set: { type } });
+      return modifiedCount === 1;
+    };
+
+    let moved = await moveVote();
+    if (!moved) {
+      try {
+        await votesCollection.insertOne({ ...key, type });
+      } catch (err) {
+        if (err.code !== 11000) throw err;
+        // A vote exists: either the same one, or the opposite one saved a moment ago.
+        moved = await moveVote();
+        if (!moved) {
+          return res.status(409).send({ message: `You have already ${type}d this post`, modifiedCount: 0 });
+        }
+      }
+    }
+
+    let result;
+    try {
+      result = await allMsgCollection.updateOne({ _id }, { $inc: moved ? { [type]: 1, [other]: -1 } : { [type]: 1 } });
+    } catch (err) {
+      // The total did not change, so take the vote back and let the user try again.
+      if (moved) await votesCollection.updateOne({ ...key, type }, { $set: { type: other } });
+      else await votesCollection.deleteOne({ ...key, type });
+      throw err;
+    }
+    io.emit('vote-update', { id: key.postId, type, moved });
+    res.send({ ...result, moved });
   });
 
-  app.patch('/allMsg/downvote/:id', verifyToken, async (req, res) => {
-    const id = req.params.id;
-    const result = await allMsgCollection.updateOne({ _id: new ObjectId(id) }, { $inc: { downvote: 1 } });
-    io.emit('vote-update', { id, type: 'downvote' });
-    res.send(result);
-  });
+  app.patch('/allMsg/upvote/:id', verifyToken, vote('upvote', 'downvote'));
+  app.patch('/allMsg/downvote/:id', verifyToken, vote('downvote', 'upvote'));
 
   app.patch('/allMsg/commentsCount/:id', verifyToken, async (req, res) => {
     const id = req.params.id;
@@ -409,6 +452,7 @@ async function run() {
     }
     const result = await allMsgCollection.deleteOne({ _id: new ObjectId(id) });
     await commentsCollection.deleteMany({ postId: id });
+    await votesCollection.deleteMany({ postId: new ObjectId(id).toString() });
     res.send(result);
   });
 
