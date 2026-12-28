@@ -59,11 +59,22 @@ const payments = {
   other: { status: 'succeeded', amount: 10000, currency: 'usd', metadata: { email: 'someone@x.com' } },
 };
 let created;
+let createdKeys = [];
 const stubs = {
   mongodb: { ...require('mongodb'), MongoClient },
   stripe: () => ({ paymentIntents: {
-    retrieve: async (key) => { if (!payments[key]) throw new Error('missing'); return payments[key]; },
-    create: async (args) => { created = args; return { client_secret: 's' }; },
+    retrieve: async (key) => {
+      if (key === 'offline') throw Object.assign(new Error('offline'), { type: 'StripeConnectionError' });
+      if (!payments[key]) throw Object.assign(new Error('missing'), { type: 'StripeInvalidRequestError' });
+      return payments[key];
+    },
+    create: async (args, { idempotencyKey }) => {
+      created = args;
+      createdKeys.push(idempotencyKey);
+      const key = `pi_${idempotencyKey}`;
+      payments[key] ??= { ...args, id: key, status: 'requires_payment_method', client_secret: `secret_${key}` };
+      return payments[key];
+    },
   } }),
   'firebase-admin/app': { initializeApp() {} },
   'firebase-admin/auth': { getAuth: () => ({ verifyIdToken: async (t) => {
@@ -143,9 +154,9 @@ test('membership needs the full payment by the same user', async () => {
 });
 
 test('the server sets the price', async () => {
-  await call('POST', '/create-payment-intent', { price: 0.01 }, 'user@x.com');
+  await call('POST', '/create-payment-intent', { price: 0.01 }, 'buyer@x.com');
   assert.equal(created.amount, 10000);
-  assert.equal(created.metadata.email, 'user@x.com');
+  assert.equal(created.metadata.email, 'buyer@x.com');
 });
 
 test('the comment count follows adds and deletes, and replies go with their parent', async () => {
@@ -287,4 +298,45 @@ test('getting an API token also saves the user, once, and keeps role and members
   Object.assign(saved[0], { role: 'admin', membership: 'member' });
   await call('POST', '/jwt', { idToken: 'ok:both@x.com|New Name' });
   assert.deepEqual([saved[0].name, saved[0].role, saved[0].membership], ['New Name', 'admin', 'member']);
+});
+
+test('saving a paid membership can be repeated, and a Stripe outage is not reported as a missing payment', async () => {
+  payments.paid2 = { ...payments.paid, metadata: { email: 'payer@x.com' } };
+  const patch = (paymentIntentId) => call('PATCH', '/users/payer@x.com', { paymentIntentId }, 'payer@x.com');
+  assert.equal((await patch('offline')).status, 500);
+  // This user has no record yet, and must still get what they paid for.
+  assert.equal((await patch('paid2')).status, 200);
+  assert.equal((await patch('paid2')).status, 200);
+  assert.deepEqual(store.users.filter((u) => u.email === 'payer@x.com').map((u) => u.membership), ['member']);
+  payments.refunded = { ...payments.paid2, latest_charge: { refunded: true } };
+  assert.equal((await patch('refunded')).status, 402);
+});
+
+test('nobody is asked to pay twice', async () => {
+  const start = () => call('POST', '/create-payment-intent', null, 'gold@x.com');
+  const count = () => createdKeys.length;
+
+  // Two tabs, and a later visit, all share one payment.
+  const [a, b] = await Promise.all([start(), start()]);
+  assert.ok(a.body.clientSecret);
+  assert.equal(a.body.clientSecret, b.body.clientSecret);
+  const made = count();
+  assert.equal((await start()).body.clientSecret, a.body.clientSecret);
+  assert.equal(count(), made);
+
+  // Paid, but the membership was never saved: the next visit repairs it.
+  const user = store.users.find((u) => u.email === 'gold@x.com');
+  payments[user.paymentIntentId].status = 'processing';
+  assert.equal((await start()).status, 409);
+  assert.equal(user.membership, undefined);
+  payments[user.paymentIntentId].status = 'succeeded';
+  assert.equal((await start()).status, 409);
+  assert.equal(user.membership, 'member');
+  assert.equal((await start()).status, 409);
+  assert.equal(count(), made);
+
+  // A canceled payment can be started again.
+  user.membership = undefined;
+  payments[user.paymentIntentId].status = 'canceled';
+  assert.notEqual((await start()).body.clientSecret, a.body.clientSecret);
 });
