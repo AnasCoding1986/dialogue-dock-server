@@ -296,6 +296,23 @@ async function run() {
     return rest;
   };
 
+  // Longest text accepted, in characters.
+  const LIMITS = { title: 200, text: 10000, tag: 50, comment: 5000 };
+
+  // Returns the trimmed text, or null when it is not text, is empty or is too long.
+  const cleanText = (value, max) => {
+    const text = typeof value === 'string' ? value.trim() : '';
+    return text && text.length <= max ? text : null;
+  };
+
+  // The name and photo shown with a post or comment come from the account, never from the request.
+  const authorOf = (user) => ({ name: user?.name || 'DialogueDock user', photo: user?.photo || '' });
+
+  // Finds a document by an ID from the request body, which can be anything.
+  const findById = async (collection, id) => (
+    typeof id === 'string' && ObjectId.isValid(id) ? collection.findOne({ _id: new ObjectId(id) }) : null
+  );
+
   // allMsg routes
   app.get('/allMsg', async (req, res) => {
     const page = parseInt(req.query.page) || 1;
@@ -359,8 +376,14 @@ async function run() {
     res.send({ count });
   });
 
-  app.post('/allMsg', verifyToken, async (req, res) => {
-    const msg = req.body;
+  app.post('/allMsg', verifyToken, handle(async (req, res) => {
+    const fields = {};
+    for (const field of ['title', 'text', 'tag']) {
+      fields[field] = cleanText(req.body?.[field], LIMITS[field]);
+      if (!fields[field]) {
+        return res.status(400).send({ message: `${field} is required and can have up to ${LIMITS[field]} characters` });
+      }
+    }
     const email = req.decoded.email;
     const user = await userCollection.findOne({ email });
 
@@ -377,12 +400,19 @@ async function run() {
       return res.status(403).send({ message: 'Free users can only publish 5 posts per month. Upgrade to post limitlessly!' });
     }
 
-    msg.email = email;
-    msg.postTime = new Date().toISOString();
+    const msg = {
+      ...fields,
+      ...authorOf(user),
+      email,
+      postTime: new Date().toISOString(),
+      upvote: 0,
+      downvote: 0,
+      commentsCount: 0
+    };
     const result = await allMsgCollection.insertOne(msg);
     io.emit('new-post', withoutEmail(msg));
     res.send(result);
-  });
+  }));
 
   // The database allows one vote per user per post. Voting waits for this index, and a
   // failed attempt is retried on the next vote, so votes are never saved without it.
@@ -468,14 +498,42 @@ async function run() {
     res.send(allComments.map(({ userEmail, ...comment }) => ({ ...comment, isMine: !!me && userEmail === me })));
   });
 
-  app.post('/comments', verifyToken, async (req, res) => {
-    const comment = { ...req.body, userEmail: req.decoded.email };
+  app.post('/comments', verifyToken, handle(async (req, res) => {
+    const text = cleanText(req.body?.text, LIMITS.comment);
+    if (!text) {
+      return res.status(400).send({ message: `text is required and can have up to ${LIMITS.comment} characters` });
+    }
+    const post = await findById(allMsgCollection, req.body.postId);
+    if (!post) {
+      return res.status(400).send({ message: 'post not found' });
+    }
+    const postId = String(post._id);
+    let parentId = null;
+    if (req.body.parentId) {
+      const parent = await findById(commentsCollection, req.body.parentId);
+      if (parent?.postId !== postId) {
+        return res.status(400).send({ message: 'parent comment not found on this post' });
+      }
+      parentId = String(parent._id);
+    }
+
+    const author = authorOf(await userCollection.findOne({ email: req.decoded.email }));
+    const comment = {
+      text,
+      userName: author.name,
+      userPhoto: author.photo,
+      userEmail: req.decoded.email,
+      postTitle: post.title,
+      postId,
+      parentId,
+      time: new Date().toISOString()
+    };
     const result = await commentsCollection.insertOne(comment);
     await syncCommentsCount(comment.postId);
     const { userEmail, ...publicComment } = comment;
     io.emit('new-comment', publicComment);
     res.send(result);
-  });
+  }));
 
   // Authors can delete their own comments, admins can delete any.
   app.delete('/comments/:id', verifyToken, async (req, res) => {

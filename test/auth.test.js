@@ -119,7 +119,7 @@ test('only admins can send notifications', async () => {
 });
 
 test('comments are saved under the signed-in email', async () => {
-  await call('POST', '/comments', { text: 'hi', userEmail: 'admin@x.com' }, 'user@x.com');
+  await call('POST', '/comments', { postId: id(10), text: 'hi', userEmail: 'admin@x.com' }, 'user@x.com');
   assert.equal(store.comments.at(-1).userEmail, 'user@x.com');
 });
 
@@ -213,4 +213,49 @@ test('quick repeated clicks count once, backed by a unique index', async () => {
   assert.equal(clicks.filter((c) => c.status === 200).length, 1);
   assert.equal(post.upvote, 1);
   assert.deepEqual(indexes.votes, [['postId', 'email']]);
+});
+
+test('a post keeps only known fields, and the server fills in the rest', async () => {
+  store.users.push({ _id: id(50), email: 'writer@x.com', name: 'Writer', photo: 'w.png' });
+  const res = await call('POST', '/allMsg', {
+    title: ' Hello ', text: 'Body', tag: 'food', name: 'Admin', photo: 'admin.png', email: 'admin@x.com',
+    upvote: 500, downvote: -5, commentsCount: 9, votesCount: 9, postTime: '1999', featured: true,
+  }, 'writer@x.com');
+  assert.equal(res.status, 200);
+  const { _id, postTime, ...saved } = store.allMsg.at(-1);
+  assert.deepEqual(saved, {
+    title: 'Hello', text: 'Body', tag: 'food', name: 'Writer', photo: 'w.png', email: 'writer@x.com',
+    upvote: 0, downvote: 0, commentsCount: 0,
+  });
+  assert.ok(Math.abs(Date.now() - new Date(postTime)) < 60000);
+});
+
+test('a post with missing, empty, too long or non-text fields is refused', async () => {
+  const good = { title: 'T', text: 'B', tag: 'food' };
+  const before = store.allMsg.length;
+  for (const bad of [{ title: undefined }, { title: '  ' }, { text: { $gt: '' } }, { tag: ['food'] }, { title: 'x'.repeat(201) }, { text: 'x'.repeat(10001) }]) {
+    assert.equal((await call('POST', '/allMsg', { ...good, ...bad }, 'writer@x.com')).status, 400);
+  }
+  assert.equal(store.allMsg.length, before);
+});
+
+test('a comment needs a real post, a real parent on that post, and uses the account name', async () => {
+  store.allMsg.push({ _id: id(60), title: 'Real title' }, { _id: id(61), title: 'Other' });
+  store.comments.push({ _id: id(62), postId: id(61), text: 'on the other post' });
+  const send = (body) => call('POST', '/comments', { postId: id(60), text: 'hi', ...body }, 'writer@x.com');
+
+  assert.equal((await send({ userName: 'Admin', userPhoto: 'a.png', postTitle: 'Fake', time: '1999', pinned: true })).status, 200);
+  const { _id, time, ...saved } = store.comments.at(-1);
+  assert.deepEqual(saved, {
+    text: 'hi', userName: 'Writer', userPhoto: 'w.png', userEmail: 'writer@x.com',
+    postTitle: 'Real title', postId: id(60), parentId: null,
+  });
+  assert.equal((await send({ parentId: _id })).status, 200);
+
+  const before = store.comments.length;
+  for (const bad of [{ text: ' ' }, { text: 5 }, { text: 'x'.repeat(5001) }, { postId: id(777) }, { postId: 'nope' }, { postId: { $ne: null } },
+    { parentId: id(62) }, { parentId: id(777) }, { parentId: { $ne: null } }]) {
+    assert.equal((await send(bad)).status, 400, JSON.stringify(bad).slice(0, 60));
+  }
+  assert.equal(store.comments.length, before);
 });
