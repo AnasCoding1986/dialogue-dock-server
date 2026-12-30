@@ -71,7 +71,6 @@ The server listens on http://localhost:5000. The connection string in `index.js`
 
 ## Known limits
 
-- One user can vote on the same post more than once.
 - The first super admin is set by hand in the database.
 - The server emits Socket.io events, but the hosted version runs on serverless functions, so the client polls instead.
 - All routes are in one file. Splitting them is the next clean-up.
