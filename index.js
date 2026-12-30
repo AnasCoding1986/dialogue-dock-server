@@ -1,6 +1,7 @@
 const express = require('express');
 const app = express();
 const http = require('http');
+const { createHash } = require('crypto');
 const server = http.createServer(app);
 const { Server } = require("socket.io");
 const io = new Server(server, {
@@ -91,22 +92,63 @@ async function run() {
   const allMsgCollection = client.db("DialogueDock").collection("allMsg");
   const notificationCollection = client.db("DialogueDock").collection("notification");
   const commentsCollection = client.db("DialogueDock").collection("comments");
+  const votesCollection = client.db("DialogueDock").collection("votes");
+
+  // Express 4 does not catch errors from async handlers, so pass them to the error handler.
+  const handle = (fn) => (req, res, next) => fn(req, res, next).catch(next);
+
+  // Returns the verified claims of a Firebase ID token, or null when it proves no email.
+  const verifyIdToken = async (idToken) => {
+    if (typeof idToken !== 'string' || !idToken) return null;
+    try {
+      const claims = await getAuth().verifyIdToken(idToken);
+      return claims.email ? claims : null;
+    } catch (err) {
+      return null;
+    }
+  };
+
+  // Returns the trimmed text, or null when it is not text, is empty or is too long.
+  const cleanText = (value, max) => {
+    const text = typeof value === 'string' ? value.trim() : '';
+    return text && text.length <= max ? text : null;
+  };
+
+  // Creates the user's record, or brings its name and photo up to date.
+  // Only call this with an email taken from a verified token.
+  const saveUser = async (email, { name, photo }) => {
+    const profile = {};
+    if (cleanText(name, 100)) profile.name = cleanText(name, 100);
+    if (cleanText(photo, 2048)) profile.photo = cleanText(photo, 2048);
+
+    if (!(await userCollection.findOne({ email }))) {
+      // The ID is made from the email, so two requests at once cannot create two records.
+      const _id = new ObjectId(createHash('sha256').update(email).digest('hex').slice(0, 24));
+      try {
+        return await userCollection.insertOne({ _id, email, ...profile });
+      } catch (err) {
+        if (err.code !== 11000) throw err;
+      }
+    }
+    if (Object.keys(profile).length) {
+      await userCollection.updateOne({ email }, { $set: profile });
+    }
+    return { message: 'user already exists', insertedId: null };
+  };
 
   // JWT related
   // Issues an API token only to someone who proves their identity with a Firebase ID token.
   app.post('/jwt', async (req, res) => {
-    const { idToken } = req.body || {};
-    if (typeof idToken !== 'string' || !idToken) {
+    const claims = await verifyIdToken(req.body?.idToken);
+    if (!claims) {
       return res.status(401).send({ message: 'unauthorized access' });
     }
-    let email;
+    const { email } = claims;
+    // Older versions of the site call POST /users without a token, so their users are saved here.
     try {
-      ({ email } = await getAuth().verifyIdToken(idToken));
+      await saveUser(email, { name: claims.name, photo: claims.picture });
     } catch (err) {
-      return res.status(401).send({ message: 'unauthorized access' });
-    }
-    if (!email) {
-      return res.status(401).send({ message: 'unauthorized access' });
+      console.error('Could not save the user record:', err.message);
     }
     const token = jwt.sign({ email }, process.env.ACCESS_TOKEN_SECRET, { expiresIn: '1h' });
     res.send({ token });
@@ -206,22 +248,44 @@ async function run() {
     });
   });
 
-  app.post('/users', async (req, res) => {
-    // Copy known fields only, so role and membership can never be set from the request.
-    const { name, email, photo } = req.body || {};
-    if (typeof email !== 'string' || !email) {
-      return res.status(400).send({ message: 'email is required' });
+  // The email comes from the Firebase ID token, so people can only save their own record.
+  app.post('/users', handle(async (req, res) => {
+    const claims = await verifyIdToken(req.body?.idToken);
+    if (!claims) {
+      return res.status(401).send({ message: 'unauthorized access' });
     }
-    const user = { name, email, photo };
-    const existingUser = await userCollection.findOne({ email });
-    if (existingUser) {
-      return res.send({ message: 'user already exists', insertedId: null });
-    }
-    const result = await userCollection.insertOne(user);
-    res.send(result);
-  });
+    // Right after sign-up the token does not have the name yet, so the request can send it.
+    // Role and membership are never read from the request.
+    const { name, photo } = req.body;
+    res.send(await saveUser(claims.email, { name: name || claims.name, photo: photo || claims.picture }));
+  }));
 
-  app.patch('/users/:email', verifyToken, async (req, res) => {
+  // Returns null when Stripe has no such payment. Other errors, such as Stripe being
+  // unreachable, are thrown, so a real payment is never reported as missing.
+  const findPayment = async (paymentIntentId) => {
+    try {
+      return await stripe.paymentIntents.retrieve(paymentIntentId, { expand: ['latest_charge'] });
+    } catch (err) {
+      if (err.type === 'StripeInvalidRequestError') return null;
+      throw err;
+    }
+  };
+
+  const isMembershipPayment = (payment, email) => payment?.amount === MEMBERSHIP_PRICE_CENTS
+    && payment.currency === 'usd' && payment.metadata?.email === email;
+
+  const isPaid = (payment) => payment.status === 'succeeded' && !payment.latest_charge?.refunded;
+
+  // Safe to repeat: a second call for the same payment changes nothing.
+  const grantMembership = async (email, paymentIntentId) => {
+    const update = { $set: { membership: 'member', paymentIntentId } };
+    const result = await userCollection.updateOne({ email }, update);
+    if (result.matchedCount) return result;
+    await saveUser(email, {});
+    return userCollection.updateOne({ email }, update);
+  };
+
+  app.patch('/users/:email', verifyToken, handle(async (req, res) => {
     const email = req.params.email;
     if (email !== req.decoded.email) {
       return res.status(403).send({ message: 'forbidden access' });
@@ -231,19 +295,15 @@ async function run() {
     if (typeof paymentIntentId !== 'string' || !paymentIntentId) {
       return res.status(400).send({ message: 'paymentIntentId is required' });
     }
-    let payment;
-    try {
-      payment = await stripe.paymentIntents.retrieve(paymentIntentId);
-    } catch (err) {
+    const payment = await findPayment(paymentIntentId);
+    if (!payment) {
       return res.status(400).send({ message: 'payment not found' });
     }
-    if (payment.status !== 'succeeded' || payment.amount !== MEMBERSHIP_PRICE_CENTS
-      || payment.currency !== 'usd' || payment.metadata?.email !== email) {
+    if (!isMembershipPayment(payment, email) || !isPaid(payment)) {
       return res.status(402).send({ message: 'payment not completed' });
     }
-    const result = await userCollection.updateOne({ email }, { $set: { membership: 'member' } });
-    res.send(result);
-  });
+    res.send(await grantMembership(email, paymentIntentId));
+  }));
 
   // Promote user to admin (admin or superadmin can do this)
   app.patch('/users/admin/:id', verifyToken, verifyAdmin, async (req, res) => {
@@ -291,6 +351,17 @@ async function run() {
     const { email, ...rest } = post;
     return rest;
   };
+
+  // Longest text accepted, in characters.
+  const LIMITS = { title: 200, text: 10000, tag: 50, comment: 5000 };
+
+  // The name and photo shown with a post or comment come from the account, never from the request.
+  const authorOf = (user) => ({ name: user?.name || 'DialogueDock user', photo: user?.photo || '' });
+
+  // Finds a document by an ID from the request body, which can be anything.
+  const findById = async (collection, id) => (
+    typeof id === 'string' && ObjectId.isValid(id) ? collection.findOne({ _id: new ObjectId(id) }) : null
+  );
 
   // allMsg routes
   app.get('/allMsg', async (req, res) => {
@@ -355,8 +426,14 @@ async function run() {
     res.send({ count });
   });
 
-  app.post('/allMsg', verifyToken, async (req, res) => {
-    const msg = req.body;
+  app.post('/allMsg', verifyToken, handle(async (req, res) => {
+    const fields = {};
+    for (const field of ['title', 'text', 'tag']) {
+      fields[field] = cleanText(req.body?.[field], LIMITS[field]);
+      if (!fields[field]) {
+        return res.status(400).send({ message: `${field} is required and can have up to ${LIMITS[field]} characters` });
+      }
+    }
     const email = req.decoded.email;
     const user = await userCollection.findOne({ email });
 
@@ -373,26 +450,72 @@ async function run() {
       return res.status(403).send({ message: 'Free users can only publish 5 posts per month. Upgrade to post limitlessly!' });
     }
 
-    msg.email = email;
-    msg.postTime = new Date().toISOString();
+    const msg = {
+      ...fields,
+      ...authorOf(user),
+      email,
+      postTime: new Date().toISOString(),
+      upvote: 0,
+      downvote: 0,
+      commentsCount: 0
+    };
     const result = await allMsgCollection.insertOne(msg);
     io.emit('new-post', withoutEmail(msg));
     res.send(result);
+  }));
+
+  // The database allows one vote per user per post. Voting waits for this index, and a
+  // failed attempt is retried on the next vote, so votes are never saved without it.
+  let votesIndex = null;
+  const ensureVotesIndex = () => {
+    votesIndex ??= votesCollection.createIndex({ postId: 1, email: 1 }, { unique: true })
+      .catch((err) => { votesIndex = null; throw err; });
+    return votesIndex;
+  };
+
+  const vote = (type, other) => handle(async (req, res) => {
+    await ensureVotesIndex();
+    const _id = new ObjectId(req.params.id);
+    if (!(await allMsgCollection.findOne({ _id }))) {
+      return res.status(404).send({ message: 'post not found' });
+    }
+
+    // Taken from the ObjectId, so one post always has one spelling.
+    const key = { postId: _id.toString(), email: req.decoded.email };
+    const moveVote = async () => {
+      const { modifiedCount } = await votesCollection.updateOne({ ...key, type: other }, { $set: { type } });
+      return modifiedCount === 1;
+    };
+
+    let moved = await moveVote();
+    if (!moved) {
+      try {
+        await votesCollection.insertOne({ ...key, type });
+      } catch (err) {
+        if (err.code !== 11000) throw err;
+        // A vote exists: either the same one, or the opposite one saved a moment ago.
+        moved = await moveVote();
+        if (!moved) {
+          return res.status(409).send({ message: `You have already ${type}d this post`, modifiedCount: 0 });
+        }
+      }
+    }
+
+    let result;
+    try {
+      result = await allMsgCollection.updateOne({ _id }, { $inc: moved ? { [type]: 1, [other]: -1 } : { [type]: 1 } });
+    } catch (err) {
+      // The total did not change, so take the vote back and let the user try again.
+      if (moved) await votesCollection.updateOne({ ...key, type }, { $set: { type: other } });
+      else await votesCollection.deleteOne({ ...key, type });
+      throw err;
+    }
+    io.emit('vote-update', { id: key.postId, type, moved });
+    res.send({ ...result, moved });
   });
 
-  app.patch('/allMsg/upvote/:id', verifyToken, async (req, res) => {
-    const id = req.params.id;
-    const result = await allMsgCollection.updateOne({ _id: new ObjectId(id) }, { $inc: { upvote: 1 } });
-    io.emit('vote-update', { id, type: 'upvote' });
-    res.send(result);
-  });
-
-  app.patch('/allMsg/downvote/:id', verifyToken, async (req, res) => {
-    const id = req.params.id;
-    const result = await allMsgCollection.updateOne({ _id: new ObjectId(id) }, { $inc: { downvote: 1 } });
-    io.emit('vote-update', { id, type: 'downvote' });
-    res.send(result);
-  });
+  app.patch('/allMsg/upvote/:id', verifyToken, vote('upvote', 'downvote'));
+  app.patch('/allMsg/downvote/:id', verifyToken, vote('downvote', 'upvote'));
 
   app.patch('/allMsg/commentsCount/:id', verifyToken, async (req, res) => {
     const id = req.params.id;
@@ -409,6 +532,7 @@ async function run() {
     }
     const result = await allMsgCollection.deleteOne({ _id: new ObjectId(id) });
     await commentsCollection.deleteMany({ postId: id });
+    await votesCollection.deleteMany({ postId: new ObjectId(id).toString() });
     res.send(result);
   });
 
@@ -424,14 +548,42 @@ async function run() {
     res.send(allComments.map(({ userEmail, ...comment }) => ({ ...comment, isMine: !!me && userEmail === me })));
   });
 
-  app.post('/comments', verifyToken, async (req, res) => {
-    const comment = { ...req.body, userEmail: req.decoded.email };
+  app.post('/comments', verifyToken, handle(async (req, res) => {
+    const text = cleanText(req.body?.text, LIMITS.comment);
+    if (!text) {
+      return res.status(400).send({ message: `text is required and can have up to ${LIMITS.comment} characters` });
+    }
+    const post = await findById(allMsgCollection, req.body.postId);
+    if (!post) {
+      return res.status(400).send({ message: 'post not found' });
+    }
+    const postId = String(post._id);
+    let parentId = null;
+    if (req.body.parentId) {
+      const parent = await findById(commentsCollection, req.body.parentId);
+      if (parent?.postId !== postId) {
+        return res.status(400).send({ message: 'parent comment not found on this post' });
+      }
+      parentId = String(parent._id);
+    }
+
+    const author = authorOf(await userCollection.findOne({ email: req.decoded.email }));
+    const comment = {
+      text,
+      userName: author.name,
+      userPhoto: author.photo,
+      userEmail: req.decoded.email,
+      postTitle: post.title,
+      postId,
+      parentId,
+      time: new Date().toISOString()
+    };
     const result = await commentsCollection.insertOne(comment);
     await syncCommentsCount(comment.postId);
     const { userEmail, ...publicComment } = comment;
     io.emit('new-comment', publicComment);
     res.send(result);
-  });
+  }));
 
   // Authors can delete their own comments, admins can delete any.
   app.delete('/comments/:id', verifyToken, async (req, res) => {
@@ -463,15 +615,43 @@ async function run() {
   });
 
   // Payment intent route
-  app.post("/create-payment-intent", verifyToken, async (req, res) => {
+  // Each user has one open payment at a time. It is remembered on their record, so someone
+  // who paid but did not get the membership receives it here instead of paying again.
+  app.post("/create-payment-intent", verifyToken, handle(async (req, res) => {
+    const email = req.decoded.email;
+    let user = await userCollection.findOne({ email });
+    if (!user) {
+      await saveUser(email, {});
+      user = await userCollection.findOne({ email });
+    }
+    if (user.membership === 'member') {
+      return res.status(409).send({ message: 'You already have a Gold membership.' });
+    }
+
+    const previous = user.paymentIntentId ? await findPayment(user.paymentIntentId) : null;
+    if (isMembershipPayment(previous, email)) {
+      if (isPaid(previous)) {
+        await grantMembership(email, user.paymentIntentId);
+        return res.status(409).send({ message: 'We found your earlier payment. Your Gold membership is now active.' });
+      }
+      if (previous.status === 'processing') {
+        return res.status(409).send({ message: 'Your earlier payment is still being processed. Please check again in a few minutes.' });
+      }
+      if (previous.status.startsWith('requires_')) {
+        return res.send({ clientSecret: previous.client_secret });
+      }
+    }
+
+    // With the same key Stripe returns the same payment, so two open tabs cannot create two.
     const paymentIntent = await stripe.paymentIntents.create({
       amount: MEMBERSHIP_PRICE_CENTS,
       currency: "usd",
       payment_method_types: ['card'],
-      metadata: { email: req.decoded.email }
-    });
+      metadata: { email }
+    }, { idempotencyKey: `membership-${user._id}-${user.paymentIntentId || 'first'}` });
+    await userCollection.updateOne({ email }, { $set: { paymentIntentId: paymentIntent.id } });
     res.send({ clientSecret: paymentIntent.client_secret });
-  });
+  }));
 
   // Send a ping to confirm a successful connection
   await client.db("admin").command({ ping: 1 });

@@ -16,7 +16,7 @@ The browser is never trusted with these:
 - **What you paid.** The server sets the price. Before it upgrades a member, it asks Stripe whether the payment succeeded, for the full amount, by the same person.
 - **What others see.** Emails are stripped from public posts and comments.
 
-The code is in [`index.js`](index.js) and the tests are in [`test/auth.test.js`](test/auth.test.js).
+The code is in [`index.js`](index.js) and the tests are in [`test/`](test).
 
 ## Tests
 
@@ -25,7 +25,13 @@ npm install
 npm test
 ```
 
-Twelve tests start the real server with in-memory stand-ins for MongoDB, Stripe and Firebase. You need no accounts or keys to run them.
+21 tests start the real server with in-memory stand-ins for MongoDB, Stripe and Firebase. You need no accounts or keys to run them.
+
+[`real-database.test.js`](test/real-database.test.js) also runs against a real MongoDB, for example to check that 20 clicks at once count as one vote. GitHub runs it on every push. To run it yourself, start a local MongoDB. The test deletes the `DialogueDock` database there first.
+
+```bash
+TEST_MONGO_URL=mongodb://127.0.0.1:27017 npm test
+```
 
 ## Run it locally
 
