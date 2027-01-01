@@ -16,7 +16,18 @@ The browser is never trusted with these:
 - **What you paid.** The server sets the price. Before it upgrades a member, it asks Stripe whether the payment succeeded, for the full amount, by the same person.
 - **What others see.** Emails are stripped from public posts and comments.
 
-The code is in [`index.js`](index.js) and the tests are in [`test/`](test).
+## Where things are
+
+| File | What is in it |
+|---|---|
+| [`index.js`](index.js) | Starts the server and connects the routes |
+| [`routes/`](routes) | One file each for users, posts, comments, notifications and payments |
+| [`auth.js`](auth.js) | Checks tokens and admin roles |
+| [`users.js`](users.js) | Saves user records |
+| [`comments-count.js`](comments-count.js) | Recounts the comments on a post |
+| [`db.js`](db.js) | The MongoDB connection and collections |
+| [`helpers.js`](helpers.js) | Small checks for text, IDs and errors |
+| [`test/`](test) | The tests |
 
 ## Tests
 
@@ -42,7 +53,7 @@ cp .env.example .env   # then fill in your own values
 npm start
 ```
 
-The server listens on http://localhost:5000. The connection string in `index.js` names a specific Atlas cluster, so change the host to your own.
+The server listens on http://localhost:5000. The connection string in `db.js` names a specific Atlas cluster, so change the host to your own.
 
 ## API
 
@@ -73,4 +84,3 @@ The server listens on http://localhost:5000. The connection string in `index.js`
 
 - The first super admin is set by hand in the database.
 - The server emits Socket.io events, but the hosted version runs on serverless functions, so the client polls instead.
-- All routes are in one file. Splitting them is the next clean-up.
