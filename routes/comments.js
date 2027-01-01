@@ -9,7 +9,7 @@ const { syncCommentsCount } = require('../comments-count');
 const router = express.Router();
 router.param('id', checkId);
 
-router.get('/comments', async (req, res) => {
+router.get('/comments', handle(async (req, res) => {
   let query = {};
   if (req.query.postId) {
     query.postId = req.query.postId;
@@ -17,7 +17,7 @@ router.get('/comments', async (req, res) => {
   const allComments = await commentsCollection.find(query).toArray();
   const me = callerEmail(req);
   res.send(allComments.map(({ userEmail, ...comment }) => ({ ...comment, isMine: !!me && userEmail === me })));
-});
+}));
 
 router.post('/comments', verifyToken, handle(async (req, res) => {
   const text = cleanText(req.body?.text, LIMITS.comment);
@@ -57,7 +57,7 @@ router.post('/comments', verifyToken, handle(async (req, res) => {
 }));
 
 // Authors can delete their own comments, admins can delete any.
-router.delete('/comments/:id', verifyToken, async (req, res) => {
+router.delete('/comments/:id', verifyToken, handle(async (req, res) => {
   const id = req.params.id;
   const comment = await commentsCollection.findOne({ _id: new ObjectId(id) });
   if (comment?.userEmail !== req.decoded.email && !(await isAdminEmail(req.decoded.email))) {
@@ -70,6 +70,6 @@ router.delete('/comments/:id', verifyToken, async (req, res) => {
     await syncCommentsCount(comment.postId);
   }
   res.send(result);
-});
+}));
 
 module.exports = router;

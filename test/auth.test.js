@@ -13,6 +13,7 @@ const id = (n) => String(n).padStart(24, '0');
 const match = (doc, q) => Object.entries(q).every(([k, v]) => String(doc[k]) === String(v));
 const indexes = {};
 let lastId = 900;
+let databaseDown = false;
 // Like MongoDB: _id is always unique, other fields only after a unique index is created.
 const assertUnique = (name, rows, doc) => {
   for (const fields of [['_id'], ...(indexes[name] ?? [])]) {
@@ -21,7 +22,17 @@ const assertUnique = (name, rows, doc) => {
     }
   }
 };
-const collection = (name) => {
+// Every call fails while databaseDown is true.
+const collection = (name) => new Proxy(workingCollection(name), {
+  get: (target, method) => (...args) => {
+    if (!databaseDown) return target[method](...args);
+    const fail = async () => { throw new Error('database is down'); };
+    if (method !== 'find') return fail();
+    const cursor = { sort: () => cursor, skip: () => cursor, limit: () => cursor, toArray: fail };
+    return cursor;
+  },
+});
+const workingCollection = (name) => {
   const rows = (store[name] ??= []);
   return {
     createIndex: async (keys, { unique } = {}) => { if (unique) (indexes[name] ??= []).push(Object.keys(keys)); },
@@ -339,4 +350,24 @@ test('nobody is asked to pay twice', async () => {
   user.membership = undefined;
   payments[user.paymentIntentId].status = 'canceled';
   assert.notEqual((await start()).body.clientSecret, a.body.clientSecret);
+});
+
+test('every route answers 500 when the database fails, instead of hanging', async (t) => {
+  databaseDown = true;
+  t.after(() => { databaseDown = false; });
+  const routes = [
+    ['GET', '/users'], ['GET', '/users/admin/user@x.com'], ['GET', '/users/role/user@x.com'], ['GET', '/stats'],
+    ['PATCH', `/users/admin/${id(1)}`], ['PATCH', `/users/remove-admin/${id(1)}`],
+    ['GET', '/allMsg'], ['GET', '/allMsg/mine'], ['GET', `/allMsg/${id(1)}`], ['GET', '/allMsg/count/user@x.com'],
+    ['PATCH', `/allMsg/commentsCount/${id(1)}`], ['DELETE', `/allMsg/${id(1)}`],
+    ['GET', '/comments'], ['DELETE', `/comments/${id(1)}`],
+    ['GET', '/notification'], ['POST', '/notification'],
+  ];
+  for (const [method, path] of routes) {
+    const answer = await Promise.race([
+      call(method, path, method === 'POST' ? {} : undefined, 'user@x.com'),
+      new Promise((resolve) => setTimeout(resolve, 1000, { status: 'no answer' })),
+    ]);
+    assert.equal(answer.status, 500, `${method} ${path}`);
+  }
 });

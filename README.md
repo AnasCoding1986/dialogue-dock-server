@@ -36,7 +36,7 @@ npm install
 npm test
 ```
 
-21 tests start the real server with in-memory stand-ins for MongoDB, Stripe and Firebase. You need no accounts or keys to run them.
+22 tests start the real server with in-memory stand-ins for MongoDB, Stripe and Firebase. You need no accounts or keys to run them.
 
 [`real-database.test.js`](test/real-database.test.js) also runs against a real MongoDB, for example to check that 20 clicks at once count as one vote. GitHub runs it on every push. To run it yourself, start a local MongoDB. The test deletes the `DialogueDock` database there first.
 
