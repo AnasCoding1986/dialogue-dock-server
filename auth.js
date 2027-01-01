@@ -1,6 +1,7 @@
 const jwt = require('jsonwebtoken');
 const { getAuth } = require('firebase-admin/auth');
 const { userCollection } = require('./db');
+const { handle } = require('./helpers');
 
 // Returns the verified claims of a Firebase ID token, or null when it proves no email.
 const verifyIdToken = async (idToken) => {
@@ -43,23 +44,23 @@ const isAdminEmail = async (email) => {
 };
 
 // Middleware to verify admin (allows both admin and superadmin)
-const verifyAdmin = async (req, res, next) => {
+const verifyAdmin = handle(async (req, res, next) => {
   const email = req.decoded.email;
   const user = await userCollection.findOne({ email });
   if (user?.role !== 'admin' && user?.role !== 'superadmin') {
     return res.status(403).send({ message: 'forbidden access' });
   }
   next();
-};
+});
 
 // Middleware to verify super admin only
-const verifySuperAdmin = async (req, res, next) => {
+const verifySuperAdmin = handle(async (req, res, next) => {
   const email = req.decoded.email;
   const user = await userCollection.findOne({ email });
   if (user?.role !== 'superadmin') {
     return res.status(403).send({ message: 'forbidden access - super admin only' });
   }
   next();
-};
+});
 
 module.exports = { verifyIdToken, verifyToken, callerEmail, isAdminEmail, verifyAdmin, verifySuperAdmin };
